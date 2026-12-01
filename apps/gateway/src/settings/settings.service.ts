@@ -648,34 +648,67 @@ export class SettingsService {
     }
   }
 
+  /**
+   * Connect a number from credentials typed by hand.
+   *
+   * Three things were wrong here, and each of them was silent:
+   *
+   * The form posts the account id as `wabaId`; this read `whatsappBusinessId`, which is
+   * a required column — so connecting a number that did not already exist failed on a
+   * missing field, and reconnecting an existing one quietly left the old account id in
+   * place.
+   *
+   * The App Secret field was added to the form and then ignored, so a number connected
+   * this way had no secret to verify Meta's webhook signatures with.
+   *
+   * And nothing subscribed the account to this app's webhook, which Embedded Signup does
+   * for itself — so a hand-connected number could send, test clean, and never receive.
+   */
   async connectManual(scope: TenantScope, data: {
-    phoneNumberId: string; whatsappBusinessId: string; accessToken: string;
+    phoneNumberId: string; whatsappBusinessId?: string; wabaId?: string;
+    accessToken: string; appSecret?: string;
     phoneNumber?: string; displayName?: string;
   }) {
-    // Hand-entered numbers need this just as much as Embedded Signup ones — more so,
-    // because Meta subscribes the app itself during Embedded Signup and does nothing of
-    // the sort here. Callers may pass the token either encrypted or plain.
-    const usable = decryptSecret(data.accessToken) ?? data.accessToken;
-    await this.subscribeWebhook(data.whatsappBusinessId, usable);
+    const wabaId = (data.whatsappBusinessId ?? data.wabaId ?? '').trim();
+    const phoneNumberId = (data.phoneNumberId ?? '').trim();
+    if (!phoneNumberId) throw new BadRequestException('The phone number ID is required.');
+    if (!wabaId) throw new BadRequestException('The WhatsApp Business Account ID is required.');
+
+    const token = sanitizeWhatsAppToken(data.accessToken ?? '');
+    if (!token) throw new BadRequestException('An access token is required.');
+    if (!isMetaAccessToken(token)) {
+      throw new BadRequestException('That does not look like a Meta access token — it should start with "EAA".');
+    }
+
+    // Checked before anything is written: a token that Meta will not answer for is worth
+    // refusing now rather than storing and discovering on the first send.
+    const details = await this.fetchNumberDetails(phoneNumberId, token);
+    await this.subscribeWebhook(wabaId, token);
+
+    const secret = data.appSecret?.trim();
 
     return this.prisma.whatsAppIntegration.upsert({
-      where:  { phoneNumberId: data.phoneNumberId },
+      where:  { phoneNumberId },
       create: {
         tenantId:           scope.tenantId,
         businessId:         scope.businessId,
-        phoneNumberId:      data.phoneNumberId,
-        whatsappBusinessId: data.whatsappBusinessId,
-        accessToken:        data.accessToken,
+        phoneNumberId,
+        whatsappBusinessId: wabaId,
+        accessToken:        encryptSecret(token),
+        ...(secret ? { appSecret: encryptSecret(secret) } : {}),
         phoneNumber:        data.phoneNumber,
         displayName:        data.displayName,
         isActive:           true,
+        ...details,
       },
       update: {
-        whatsappBusinessId: data.whatsappBusinessId,
-        accessToken:        data.accessToken,
+        whatsappBusinessId: wabaId,
+        accessToken:        encryptSecret(token),
+        ...(secret ? { appSecret: encryptSecret(secret) } : {}),
         phoneNumber:        data.phoneNumber,
         displayName:        data.displayName,
         isActive:           true,
+        ...details,
       },
     });
   }
