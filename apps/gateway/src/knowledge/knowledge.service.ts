@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '@lib/prisma';
 import {
   TenantScope, MessageEventsService, docTypeOf, extractFileText, extractUrlText,
+  validateFlowDocument,
 } from '@lib/common';
 import { AiService } from '../ai/ai.service';
 
@@ -641,8 +642,21 @@ export class KnowledgeService {
     });
   }
 
+  /**
+   * Put a flow live, but only if it would actually work.
+   *
+   * This used to flip the flag unconditionally: the only gate was in the browser, and
+   * the endpoint it asked first passed anything with a start node. A flow whose question
+   * saved its answer nowhere went live and threw every answer away.
+   */
   async publishFlow(scope: TenantScope, id: string) {
-    await this.getFlow(scope, id);
+    const flow = await this.getFlow(scope, id);
+    const { valid, errors } = validateFlowDocument(flow.nodes, flow.edges);
+    if (!valid) {
+      throw new BadRequestException(
+        `This flow cannot go live yet: ${errors.join(' ')}`,
+      );
+    }
     return this.prisma.chatbotFlow.update({
       where: { id },
       data:  { isActive: true },
@@ -731,30 +745,19 @@ export class KnowledgeService {
     return { actions, status, nodeCount: nodes.length, edgeCount: edges.length };
   }
 
+  /**
+   * Check a flow, saved or still only on the canvas.
+   *
+   * The builder reads `issues` off this and renders each one, so the answer has to carry
+   * them. It used to return a flat `errors` list of three structural checks instead,
+   * which left `issues` undefined — and the builder threw while rendering the result,
+   * taking the whole toolbar with it. That is what "Save and Publish do nothing" was.
+   */
   async validateFlow(scope: TenantScope, id: string, overrideNodes?: unknown[], overrideEdges?: unknown[]) {
-    const flow   = await this.getFlow(scope, id);
-    const errors: string[] = [];
-    // Use request-body nodes/edges when provided (validates unsaved builder state)
-    const nodes  = (overrideNodes && overrideNodes.length > 0) ? overrideNodes as any[]
-                 : Array.isArray(flow.nodes) ? flow.nodes as any[] : [];
-    const edges  = (overrideEdges !== undefined) ? overrideEdges as any[]
-                 : Array.isArray(flow.edges) ? flow.edges as any[] : [];
-
-    if (nodes.length === 0) errors.push('Flow has no nodes');
-
-    const nodeIds = new Set(nodes.map((n: any) => n.id));
-    const hasStart = nodes.some((n: any) => n.type === 'start');
-    if (!hasStart) errors.push('Flow has no start node');
-
-    for (const edge of edges) {
-      if (edge.target && !nodeIds.has(edge.target)) {
-        errors.push(`Edge target "${edge.target}" does not exist`);
-      }
-      if (edge.source && !nodeIds.has(edge.source)) {
-        errors.push(`Edge source "${edge.source}" does not exist`);
-      }
-    }
-    return { valid: errors.length === 0, errors };
+    const flow  = await this.getFlow(scope, id);
+    const nodes = (overrideNodes && overrideNodes.length > 0) ? overrideNodes : flow.nodes;
+    const edges = (overrideEdges !== undefined) ? overrideEdges : flow.edges;
+    return validateFlowDocument(nodes, edges);
   }
 
   /**
