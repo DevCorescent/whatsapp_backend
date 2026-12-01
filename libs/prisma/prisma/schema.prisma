@@ -107,6 +107,10 @@ model Business {
   aiResponseTone        String?
   aiTemperature         Float                    @default(0.7)
   aiMaxTokens           Int                      @default(500)
+  /// How far back the assistant reads this workspace's chats, in minutes. A customer
+  /// returning after longer than this is answered fresh rather than in the context of
+  /// whatever they were discussing before.
+  aiMemoryMinutes       Int                      @default(720)
   offHoursMessage       String?
   createdAt             DateTime                 @default(now())
   updatedAt             DateTime                 @updatedAt
@@ -1955,6 +1959,8 @@ enum FlowRunStatus {
   IN_PROGRESS
   COMPLETED
   HANDOFF
+  /// Stopped answering for longer than the flow allows, so the next message starts over.
+  ABANDONED
 }
 
 enum PlanChangeKind {

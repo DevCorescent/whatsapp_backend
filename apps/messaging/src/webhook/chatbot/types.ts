@@ -52,6 +52,12 @@ export interface StartNodeData {
   rerun?: FlowRerun;
   /** Minutes of quiet before the same customer may start this flow again. */
   rerunAfterMinutes?: number;
+  /**
+   * How long a part-finished run stays resumable, in minutes. Past it, the next message
+   * starts the flow over instead of handing the customer question four of a conversation
+   * they have forgotten. 0 keeps a run resumable for good.
+   */
+  resumeWithinMinutes?: number;
 }
 
 export interface MessageNodeData {

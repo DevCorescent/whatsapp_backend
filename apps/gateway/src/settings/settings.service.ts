@@ -292,7 +292,7 @@ export class SettingsService {
       }),
       this.prisma.business.findUnique({
         where:  { id: businessId },
-        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, name: true },
+        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, aiMemoryMinutes: true, name: true },
       }),
     ]);
     const { name: businessName, ...businessSettings } = business ?? { name: null };
@@ -307,7 +307,7 @@ export class SettingsService {
   async updateAiSettings(scope: TenantScope, data: {
     aiEnabled?: boolean; aiModel?: string; aiSystemPrompt?: string;
     aiInstructions?: unknown; aiPersonality?: string; aiResponseTone?: string;
-    aiTemperature?: number; aiMaxTokens?: number;
+    aiTemperature?: number; aiMaxTokens?: number; aiMemoryMinutes?: number;
     autoReply?: boolean; autoReplyDelay?: number; offHoursMessage?: string;
   }) {
     await this.getBusiness(scope); // 404 guard
@@ -328,6 +328,7 @@ export class SettingsService {
     if (data.aiResponseTone  !== undefined) bizData.aiResponseTone  = data.aiResponseTone;
     if (data.aiTemperature   !== undefined) bizData.aiTemperature   = data.aiTemperature;
     if (data.aiMaxTokens     !== undefined) bizData.aiMaxTokens     = data.aiMaxTokens;
+    if (data.aiMemoryMinutes !== undefined) bizData.aiMemoryMinutes = Math.max(0, Math.trunc(data.aiMemoryMinutes));
     if (data.offHoursMessage !== undefined) bizData.offHoursMessage = data.offHoursMessage;
 
     const [settings, business] = await Promise.all([
@@ -346,11 +347,11 @@ export class SettingsService {
         ? this.prisma.business.update({
             where:  { id: scope.businessId },
             data:   bizData,
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true },
           })
         : this.prisma.business.findUnique({
             where:  { id: scope.businessId },
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true },
           }),
     ]);
 

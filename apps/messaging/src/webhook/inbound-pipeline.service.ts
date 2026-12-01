@@ -21,6 +21,12 @@ import type { FlowVariables } from './chatbot/engine';
 const DEFAULT_OPT_OUT = ['STOP', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT', 'OPTOUT'];
 const DEFAULT_OPT_IN  = ['START', 'SUBSCRIBE', 'YES', 'HELLO', 'HELP'];
 const AI_HISTORY_LIMIT = 20;
+
+/** How long a part-finished flow stays resumable when its Start step does not say. */
+const DEFAULT_RESUME_MINUTES = 1440;
+
+/** How far back the assistant reads, when the workspace does not say. */
+const DEFAULT_AI_MEMORY_MINUTES = 720;
 const WA_API_VERSION = 'v20.0';
 
 interface WACreds { phoneNumberId: string; apiKey: string }
@@ -504,10 +510,14 @@ export class InboundPipelineService {
   }
 
   /** The Start step's own settings, read off the saved canvas. */
-  private startSettings(nodes: unknown): { rerun?: string; rerunAfterMinutes?: number } {
+  private startSettings(nodes: unknown): {
+    rerun?: string; rerunAfterMinutes?: number; resumeWithinMinutes?: number;
+  } {
     const list  = Array.isArray(nodes) ? nodes as any[] : [];
     const start = list.find((n) => n?.type === 'start');
-    return (start?.data ?? {}) as { rerun?: string; rerunAfterMinutes?: number };
+    return (start?.data ?? {}) as {
+      rerun?: string; rerunAfterMinutes?: number; resumeWithinMinutes?: number;
+    };
   }
 
   /**
@@ -534,6 +544,57 @@ export class InboundPipelineService {
     const gapMs      = Math.max(1, rerunAfterMinutes ?? 1440) * 60_000;
     const quietSince = (last.endedAt ?? last.updatedAt ?? last.startedAt).getTime();
     return Date.now() - quietSince >= gapMs;
+  }
+
+  /**
+   * Whether a part-finished run has sat too long to be worth continuing.
+   *
+   * Measured from the last thing that actually happened in the run, not from the
+   * conversation, because the message being handled right now has already been saved and
+   * would make every conversation look fresh.
+   */
+  private async resumeHasExpired(flowId: string, conversationId: string): Promise<boolean> {
+    const flow = await this.prisma.chatbotFlow.findUnique({
+      where: { id: flowId }, select: { nodes: true },
+    });
+    const minutes = this.startSettings(flow?.nodes).resumeWithinMinutes ?? DEFAULT_RESUME_MINUTES;
+    if (minutes <= 0) return false;
+
+    const run = await this.prisma.flowRun.findFirst({
+      where:   { conversationId, flowId, status: 'IN_PROGRESS' },
+      orderBy: { startedAt: 'desc' },
+      select:  { updatedAt: true },
+    });
+
+    // Conversations that were already mid-flow before runs were recorded have no row to
+    // read, so fall back to when the flow last said anything.
+    const lastActivity = run?.updatedAt ?? (await this.prisma.message.findFirst({
+      where:   { conversationId, direction: 'OUTBOUND', isNote: false },
+      orderBy: { createdAt: 'desc' },
+      select:  { createdAt: true },
+    }))?.createdAt;
+    if (!lastActivity) return false;
+
+    return Date.now() - lastActivity.getTime() > minutes * 60_000;
+  }
+
+  /**
+   * Close a run the customer stopped answering.
+   *
+   * Ended at its last activity rather than now, because that is when they actually went
+   * quiet — and the "run again after a gap" clock is measured from it.
+   */
+  private async abandonRun(flowId: string, conversationId: string): Promise<void> {
+    const run = await this.prisma.flowRun.findFirst({
+      where:   { conversationId, flowId, status: 'IN_PROGRESS' },
+      orderBy: { startedAt: 'desc' },
+      select:  { id: true, updatedAt: true },
+    });
+    if (!run) return;
+    await this.prisma.flowRun.update({
+      where: { id: run.id },
+      data:  { status: 'ABANDONED', endedAt: run.updatedAt },
+    }).catch((err: any) => this.logger.error(`Could not close abandoned run ${run.id}: ${err?.message ?? err}`));
   }
 
   /** What the customer answered and where they got to, kept against this run. */
@@ -587,7 +648,21 @@ export class InboundPipelineService {
     let flowId: string | null = forcedFlowId ?? (conversation as any).activeFlowId ?? null;
     let fromNodeId: string | undefined = (conversation as any).activeNodeId ?? undefined;
     let vars: FlowVariables = ((conversation as any).flowVars as FlowVariables | null) ?? {};
-    const isResuming = !forcedFlowId && Boolean(flowId && fromNodeId);
+    let isResuming = !forcedFlowId && Boolean(flowId && fromNodeId);
+
+    // A half-answered flow was picked up from wherever it stopped, however long ago that
+    // was — so someone who gave up on a form on Monday and said "hi" the next Saturday
+    // was handed question four of a conversation they had forgotten. Past the window the
+    // flow allows, the run is closed and this message starts it over.
+    if (isResuming && await this.resumeHasExpired(flowId!, conversation.id)) {
+      await this.abandonRun(flowId!, conversation.id);
+      await this.prisma.conversation.update({
+        where: { id: conversation.id },
+        data:  { activeFlowId: null, activeNodeId: null, flowVars: Prisma.JsonNull },
+      });
+      this.logger.log(`Flow ${flowId} had gone stale on conversation ${conversation.id} — starting over`);
+      flowId = null; fromNodeId = undefined; vars = {}; isResuming = false;
+    }
 
     if (!isResuming) {
       if (forcedFlowId) {
@@ -992,11 +1067,22 @@ export class InboundPipelineService {
     contact:      any,
     creds:        WACreds,
   ): Promise<void> {
-    const messages = await this.prisma.message.findMany({
-      where:   { conversationId: conversation.id, isNote: false },
-      orderBy: { createdAt: 'asc' },
+    // Two things were wrong with this read. Ordering ascending and taking twenty gave the
+    // assistant the twenty *oldest* messages in the thread, forever — so past message
+    // twenty it could no longer see the question it was being asked. And there was no
+    // window at all, so a customer returning days later was answered in the context of
+    // whatever they had been discussing before.
+    const memoryMinutes = cfg.aiMemoryMinutes ?? DEFAULT_AI_MEMORY_MINUTES;
+    const since = memoryMinutes > 0 ? new Date(Date.now() - memoryMinutes * 60_000) : null;
+    const messages = (await this.prisma.message.findMany({
+      where:   {
+        conversationId: conversation.id,
+        isNote: false,
+        ...(since ? { createdAt: { gte: since } } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
       take:    AI_HISTORY_LIMIT,
-    });
+    })).reverse();
 
     const history = messages
       .filter((m: any) => m.content?.trim())
@@ -1131,6 +1217,7 @@ export class InboundPipelineService {
           aiEnabled: true, autoReply: true, autoReplyDelay: true,
           aiModel: true, aiPersonality: true, aiSystemPrompt: true,
           aiInstructions: true, aiTemperature: true, aiMaxTokens: true, name: true,
+          aiMemoryMinutes: true,
         },
       }),
       this.prisma.tenantSettings.findUnique({
@@ -1152,6 +1239,7 @@ export class InboundPipelineService {
       aiInstructions: (business as any)?.aiInstructions ?? null,
       aiTemperature:  (business as any)?.aiTemperature  ?? null,
       aiMaxTokens:    (business as any)?.aiMaxTokens    ?? null,
+      aiMemoryMinutes: (business as any)?.aiMemoryMinutes ?? null,
       businessName:   (business as any)?.name ?? null,
     };
   }
