@@ -551,6 +551,7 @@ export class SettingsService {
     }
 
     const details = await this.fetchNumberDetails(data.phoneNumberId, accessToken);
+    await this.subscribeWebhook(data.wabaId, accessToken);
 
     return this.prisma.whatsAppIntegration.upsert({
       where:  { phoneNumberId: data.phoneNumberId },
@@ -584,6 +585,39 @@ export class SettingsService {
    * Best effort on purpose: the number is connected either way, and failing the whole
    * connection because a label could not be read would throw away a working token.
    */
+  /**
+   * Tell Meta to send this account's messages to our webhook.
+   *
+   * Without it Meta accepts the number, lets it send, reports it healthy — and delivers
+   * nothing inbound, because a WhatsApp Business Account only posts to apps that have
+   * subscribed to it. Nothing in this codebase has ever called it: the one number that
+   * worked had been subscribed by Embedded Signup itself, so every number connected with
+   * a hand-entered token could send and never receive, with no error anywhere to say so.
+   *
+   * Safe to repeat — Meta treats a second subscribe as a no-op — so it runs on every
+   * connect and reconnect rather than only on the first.
+   */
+  private async subscribeWebhook(wabaId: string, accessToken: string): Promise<void> {
+    const version = process.env.WHATSAPP_API_VERSION ?? 'v21.0';
+    try {
+      const res = await fetch(`https://graph.facebook.com/${version}/${wabaId}/subscribed_apps`, {
+        method:  'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const json: any = await res.json().catch(() => null);
+      if (!res.ok || json?.success === false) {
+        this.logger.error(
+          `Connected ${wabaId} but could not subscribe it to the webhook — it will send but never receive: ` +
+          `${json?.error?.message ?? res.status}`,
+        );
+        return;
+      }
+      this.logger.log(`Subscribed WABA ${wabaId} to this app's webhook`);
+    } catch (err) {
+      this.logger.error(`Could not reach Meta to subscribe WABA ${wabaId}: ${(err as Error).message}`);
+    }
+  }
+
   private async fetchNumberDetails(phoneNumberId: string, accessToken: string): Promise<{
     phoneNumber?: string; displayName?: string;
     qualityRating?: string; codeVerificationStatus?: string;
@@ -618,6 +652,12 @@ export class SettingsService {
     phoneNumberId: string; whatsappBusinessId: string; accessToken: string;
     phoneNumber?: string; displayName?: string;
   }) {
+    // Hand-entered numbers need this just as much as Embedded Signup ones — more so,
+    // because Meta subscribes the app itself during Embedded Signup and does nothing of
+    // the sort here. Callers may pass the token either encrypted or plain.
+    const usable = decryptSecret(data.accessToken) ?? data.accessToken;
+    await this.subscribeWebhook(data.whatsappBusinessId, usable);
+
     return this.prisma.whatsAppIntegration.upsert({
       where:  { phoneNumberId: data.phoneNumberId },
       create: {
