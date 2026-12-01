@@ -740,6 +740,81 @@ export class AdminService {
    * carries `cloneFrom`, which is not a column, so Prisma refused the write outright.
    * Building a plan for a customer failed every time.
    */
+  // ── AI credit packs ────────────────────────────────────────────────────────
+  //
+  // What a pack of extra AI replies contains and costs. These were a constant in the
+  // source, so changing a price needed a developer and a release — which is the wrong
+  // shape for a commercial decision the platform owner makes.
+
+  async listAiCreditPacks(scope: TenantScope) {
+    await this.guard(scope, 'platform.plans.manage');
+    return this.prisma.aiCreditPack.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { credits: 'asc' }],
+    });
+  }
+
+  async createAiCreditPack(scope: TenantScope, data: Record<string, unknown>) {
+    await this.guard(scope, 'platform.plans.manage');
+    const { credits, priceMinor } = this.packFields(data);
+    if (credits === undefined || priceMinor === undefined) {
+      throw new BadRequestException('A pack needs both a number of replies and a price.');
+    }
+    return this.prisma.aiCreditPack.create({
+      data: {
+        credits,
+        priceMinor,
+        isActive:  data['isActive']  === undefined ? true : Boolean(data['isActive']),
+        sortOrder: Number(data['sortOrder'] ?? 0) || 0,
+      },
+    });
+  }
+
+  async updateAiCreditPack(scope: TenantScope, id: string, data: Record<string, unknown>) {
+    await this.guard(scope, 'platform.plans.manage');
+    const existing = await this.prisma.aiCreditPack.findUnique({ where: { id }, select: { id: true } });
+    if (!existing) throw new NotFoundException('That credit pack no longer exists');
+
+    const { credits, priceMinor } = this.packFields(data);
+    return this.prisma.aiCreditPack.update({
+      where: { id },
+      data: {
+        ...(credits    !== undefined ? { credits } : {}),
+        ...(priceMinor !== undefined ? { priceMinor } : {}),
+        ...(data['isActive']  !== undefined ? { isActive:  Boolean(data['isActive']) } : {}),
+        ...(data['sortOrder'] !== undefined ? { sortOrder: Number(data['sortOrder']) || 0 } : {}),
+      },
+    });
+  }
+
+  /**
+   * Packs are deleted rather than archived, and that is safe: a Payment keeps the amount
+   * actually charged, and the credits it bought are already on the subscription. Nothing
+   * reads a pack back after the sale.
+   */
+  async deleteAiCreditPack(scope: TenantScope, id: string) {
+    await this.guard(scope, 'platform.plans.manage');
+    await this.prisma.aiCreditPack.delete({ where: { id } }).catch(() => {
+      throw new NotFoundException('That credit pack no longer exists');
+    });
+    return { deleted: true };
+  }
+
+  /** Whole, positive numbers only — a pack of 2.5 replies for ₹99.99 is not a thing. */
+  private packFields(data: Record<string, unknown>): { credits?: number; priceMinor?: number } {
+    const out: { credits?: number; priceMinor?: number } = {};
+    if (data['credits'] !== undefined) {
+      const n = Math.trunc(Number(data['credits']));
+      if (!Number.isFinite(n) || n <= 0) throw new BadRequestException('Replies must be a whole number above zero.');
+      out.credits = n;
+    }
+    if (data['priceMinor'] !== undefined) {
+      const n = Math.trunc(Number(data['priceMinor']));
+      if (!Number.isFinite(n) || n <= 0) throw new BadRequestException('A price must be above zero.');
+      out.priceMinor = n;
+    }
+    return out;
+  }
+
   async createPlan(scope: TenantScope, data: Record<string, unknown>) {
     await this.guard(scope, 'platform.plans.manage');
     requireFields(data, ['displayName']);

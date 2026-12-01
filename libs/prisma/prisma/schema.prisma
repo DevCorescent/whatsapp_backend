@@ -1115,6 +1115,26 @@ model UserPermission {
   @@map("user_permissions")
 }
 
+/// A pack of extra AI replies, as sold on the billing screen.
+///
+/// In the database rather than in code because what a pack costs is a commercial
+/// decision, not a deployment: it was a constant, so changing a price meant a developer
+/// and a release. The platform owner sets these from the admin panel.
+model AiCreditPack {
+  id         String   @id @default(cuid())
+  /// Replies this pack adds.
+  credits    Int
+  /// Price in paise.
+  priceMinor Int
+  /// Off keeps a pack for the record without offering it for sale.
+  isActive   Boolean  @default(true)
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@map("ai_credit_packs")
+}
+
 model Wallet {
   id                       String    @id @default(cuid())
   tenantId                 String    @unique

@@ -970,22 +970,58 @@ export class BillingService {
     return this.createRazorpayOrder(scope, amountMinor, currency);
   }
 
-  /** The packs on offer, and what this account has left. */
-  async aiCredits(scope: TenantScope) {
-    const sub = await this.prisma.subscription.findUnique({
-      where:   { tenantId: scope.tenantId },
-      include: { plan: { select: { aiCredits: true, aiEnabled: true } } },
+  /**
+   * The packs on offer.
+   *
+   * From the database, because a price is a commercial decision rather than a deployment.
+   * The constant is only a fallback for an installation whose table has never been
+   * filled in — without it the billing screen would offer nothing at all and look broken
+   * rather than unconfigured.
+   */
+  private async packsOnOffer() {
+    const rows = await this.prisma.aiCreditPack.findMany({
+      where:   { isActive: true },
+      orderBy: [{ sortOrder: 'asc' }, { credits: 'asc' }],
+      select:  { id: true, credits: true, priceMinor: true },
     });
+    return rows.length > 0 ? rows : AI_CREDIT_PACKS;
+  }
+
+  /** One pack by id, wherever it is defined. */
+  private async packById(id: string) {
+    const row = await this.prisma.aiCreditPack.findUnique({
+      where:  { id },
+      select: { id: true, credits: true, priceMinor: true, isActive: true },
+    });
+    if (row) return row.isActive ? row : null;
+    return aiCreditPack(id) ?? null;
+  }
+
+  /** What this account has left, and what it can buy. */
+  async aiCredits(scope: TenantScope) {
+    const [sub, packs] = await Promise.all([
+      this.prisma.subscription.findUnique({
+        where:   { tenantId: scope.tenantId },
+        include: { plan: { select: { aiCredits: true, aiEnabled: true } } },
+      }),
+      this.packsOnOffer(),
+    ]);
     const included = sub?.plan?.aiCredits ?? 0;
     const used     = sub?.aiCreditsUsed ?? 0;
     const extra    = (sub as any)?.aiCreditsExtra ?? 0;
+
+    // Zero is the unlimited sentinel on every plan cap, this one included. Treating it
+    // as "no allowance" would tell a customer on an unlimited plan that they had run out.
+    const unlimited = included <= 0;
+
     return {
-      packs: AI_CREDIT_PACKS,
+      packs,
       aiEnabled: Boolean(sub?.plan?.aiEnabled),
+      unlimited,
       included,
       used,
       extra,
-      remaining: Math.max(0, included - used) + extra,
+      remaining: unlimited ? null : Math.max(0, included - used) + extra,
       hasRazorpay: Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']),
     };
   }
@@ -997,8 +1033,8 @@ export class BillingService {
    * with the order is a price the buyer can choose.
    */
   async createAiCreditOrder(scope: TenantScope, packId: string) {
-    const pack = aiCreditPack(packId);
-    if (!pack) throw new BadRequestException('That credit pack does not exist.');
+    const pack = await this.packById(packId);
+    if (!pack) throw new BadRequestException('That credit pack is not on sale.');
 
     const sub = await this.prisma.subscription.findUnique({
       where:   { tenantId: scope.tenantId },
@@ -1055,7 +1091,7 @@ export class BillingService {
         throw new BadRequestException('This payment has already been applied');
       }
       const now = await this.aiCredits(scope);
-      return { applied: true, alreadyApplied: true, remaining: now.remaining };
+      return { applied: true, alreadyApplied: true, remaining: now.remaining ?? null };
     }
 
     const keyId = process.env['RAZORPAY_KEY_ID'];
@@ -1070,7 +1106,7 @@ export class BillingService {
       amount: number; currency: string; status: string; notes?: Record<string, string>;
     };
 
-    const pack = aiCreditPack(order.notes?.packId ?? '');
+    const pack = await this.packById(order.notes?.packId ?? '');
     if (
       order.status !== 'paid' ||
       order.currency !== 'INR' ||
@@ -1089,7 +1125,7 @@ export class BillingService {
     });
 
     const now = await this.aiCredits(scope);
-    return { applied: true, credits: pack.credits, remaining: now.remaining };
+    return { applied: true, credits: pack.credits, remaining: now.remaining ?? null };
   }
 
   /** Adds the credits and records what was paid, at most once per Razorpay payment. */
@@ -1194,7 +1230,7 @@ export class BillingService {
     // directly and has to land as credits — putting it in the wallet would both give the
     // customer nothing they asked for and leave them with a balance they did not want.
     if (payment.notes?.purpose === 'ai_credits') {
-      const pack = aiCreditPack(payment.notes?.packId ?? '');
+      const pack = await this.packById(payment.notes?.packId ?? '');
       if (!pack || pack.priceMinor !== amountMinor) {
         this.logger.error(
           `Captured AI credit payment ${payment.id} does not match pack ${payment.notes?.packId} — not granted`,

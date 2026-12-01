@@ -216,6 +216,30 @@ export class AdminController {
     return this.svc.updatePlan(scope, id, body);
   }
 
+  @Get('ai-credit-packs')
+  @ApiOperation({ summary: 'Packs of extra AI replies on sale (super admin)' })
+  listAiCreditPacks(@CurrentTenant() scope: TenantScope) {
+    return this.svc.listAiCreditPacks(scope);
+  }
+
+  @Post('ai-credit-packs')
+  @ApiOperation({ summary: 'Put a pack of extra AI replies on sale (super admin)' })
+  createAiCreditPack(@CurrentTenant() scope: TenantScope, @Body() body: any) {
+    return this.svc.createAiCreditPack(scope, body ?? {});
+  }
+
+  @Patch('ai-credit-packs/:id')
+  @ApiOperation({ summary: 'Change a pack of extra AI replies (super admin)' })
+  updateAiCreditPack(@CurrentTenant() scope: TenantScope, @Param('id') id: string, @Body() body: any) {
+    return this.svc.updateAiCreditPack(scope, id, body ?? {});
+  }
+
+  @Delete('ai-credit-packs/:id')
+  @ApiOperation({ summary: 'Take a pack of extra AI replies off sale (super admin)' })
+  deleteAiCreditPack(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
+    return this.svc.deleteAiCreditPack(scope, id);
+  }
+
   @Get('categories')
   @ApiOperation({ summary: 'List business categories (super admin)' })
   listCategories(@CurrentTenant() scope: TenantScope) {
