@@ -553,7 +553,11 @@ export class SettingsService {
     const details = await this.fetchNumberDetails(data.phoneNumberId, accessToken);
     await this.subscribeWebhook(data.wabaId, accessToken);
 
-    return this.prisma.whatsAppIntegration.upsert({
+    const existing = await this.prisma.whatsAppIntegration.findUnique({
+      where: { phoneNumberId: data.phoneNumberId }, select: { id: true },
+    });
+
+    const row = await this.prisma.whatsAppIntegration.upsert({
       where:  { phoneNumberId: data.phoneNumberId },
       create: {
         tenantId:           scope.tenantId,
@@ -571,6 +575,8 @@ export class SettingsService {
         ...details,
       },
     });
+
+    return this.connected(row, !existing);
   }
 
   /**
@@ -585,6 +591,20 @@ export class SettingsService {
    * Best effort on purpose: the number is connected either way, and failing the whole
    * connection because a label could not be read would throw away a working token.
    */
+  /**
+   * The shape both connect screens read back.
+   *
+   * They have always read `integration` and `created` off the response; both paths
+   * returned the bare row instead, so `result.data.integration` was undefined and
+   * reading a phone number off it threw inside the success handler — which is why a
+   * connection that worked never said so on screen. The credentials are stripped on the
+   * way out, the same way the numbers list strips them.
+   */
+  private connected(row: Record<string, any>, created: boolean) {
+    const { accessToken: _a, appSecret: _s, verifyToken: _v, ...integration } = row;
+    return { integration, created };
+  }
+
   /**
    * Tell Meta to send this account's messages to our webhook.
    *
@@ -686,8 +706,11 @@ export class SettingsService {
     await this.subscribeWebhook(wabaId, token);
 
     const secret = data.appSecret?.trim();
+    const existing = await this.prisma.whatsAppIntegration.findUnique({
+      where: { phoneNumberId }, select: { id: true },
+    });
 
-    return this.prisma.whatsAppIntegration.upsert({
+    const row = await this.prisma.whatsAppIntegration.upsert({
       where:  { phoneNumberId },
       create: {
         tenantId:           scope.tenantId,
@@ -711,6 +734,8 @@ export class SettingsService {
         ...details,
       },
     });
+
+    return this.connected(row, !existing);
   }
 
   async disconnectIntegration(scope: TenantScope, id: string) {
