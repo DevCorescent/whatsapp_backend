@@ -2,6 +2,7 @@ import type {
   ApiNodeData,
   ConditionNodeData,
   ConditionRoute,
+  CreateLeadNodeData,
   DelayNodeData,
   FlowDocument,
   FlowNode,
@@ -61,6 +62,8 @@ export interface EngineExecutors {
   callApi?: (node: ApiNodeData, vars: FlowVariables) => Promise<string>;
   /** Generate an AI reply for an AI node. Returns the reply text. */
   callAi?: (node: AiPrompt, vars: FlowVariables) => Promise<string>;
+  /** Open a new enquiry for this contact. Returns what was done, for the run log. */
+  createLead?: (node: CreateLeadNodeData, vars: FlowVariables) => Promise<string>;
   /** Grade the conversation. Returns the score and its label. */
   qualifyLead?: (node: QualifyLeadNodeData) => Promise<{ score: number; label: string } | null>;
   /** Add or remove tags on the contact. */
@@ -87,6 +90,7 @@ export type EngineActionType =
   | "handoff"
   | "template"
   | "menu"
+  | "create_lead"
   | "qualify_lead"
   | "tag"
   | "lead_stage"
@@ -320,6 +324,19 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
           }
         }
         actions.push({ type: "ai", nodeId: node.id, text });
+        currentId = nextNodeId(doc, node.id);
+        break;
+      }
+      case "create_lead": {
+        const d = node.data as CreateLeadNodeData;
+        let summary = "Creating enquiries is unavailable here";
+        if (opts.executors?.createLead) {
+          // A failed create must not strand the customer mid-conversation, so the flow
+          // carries on and the reason is recorded against the step instead.
+          try { summary = await opts.executors.createLead(d, variables); }
+          catch (err) { summary = `Could not open an enquiry: ${(err as Error).message}`; }
+        }
+        actions.push({ type: "create_lead", nodeId: node.id, effect: { summary } });
         currentId = nextNodeId(doc, node.id);
         break;
       }

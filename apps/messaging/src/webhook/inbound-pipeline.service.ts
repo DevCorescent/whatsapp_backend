@@ -503,6 +503,72 @@ export class InboundPipelineService {
     return { triggered: true, flowId: flow.id, conversationId: conversation.id };
   }
 
+  /** The Start step's own settings, read off the saved canvas. */
+  private startSettings(nodes: unknown): { rerun?: string; rerunAfterMinutes?: number } {
+    const list  = Array.isArray(nodes) ? nodes as any[] : [];
+    const start = list.find((n) => n?.type === 'start');
+    return (start?.data ?? {}) as { rerun?: string; rerunAfterMinutes?: number };
+  }
+
+  /**
+   * Whether this contact may set this flow running again.
+   *
+   * "always" is the old behaviour and still the default, because a flow that greets
+   * every inbound message is the common case. "once" suits onboarding. "after" is for an
+   * enquiry bot: a gap of silence counts as a fresh enquiry and anything sooner is the
+   * same one still going, so a customer coming back a week later starts over and one
+   * sending four messages in a row does not.
+   */
+  private async canStartAgain(flowId: string, nodes: unknown, contactId: string): Promise<boolean> {
+    const { rerun, rerunAfterMinutes } = this.startSettings(nodes);
+    if ((rerun ?? 'always') === 'always') return true;
+
+    const last = await this.prisma.flowRun.findFirst({
+      where:   { flowId, contactId },
+      orderBy: { startedAt: 'desc' },
+      select:  { startedAt: true, endedAt: true, updatedAt: true },
+    });
+    if (!last) return true;
+    if (rerun === 'once') return false;
+
+    const gapMs      = Math.max(1, rerunAfterMinutes ?? 1440) * 60_000;
+    const quietSince = (last.endedAt ?? last.updatedAt ?? last.startedAt).getTime();
+    return Date.now() - quietSince >= gapMs;
+  }
+
+  /** What the customer answered and where they got to, kept against this run. */
+  private async recordRun(
+    runId:  string,
+    doc:    ReturnType<typeof toFlowDocument>,
+    result: Awaited<ReturnType<typeof runFlowStep>>,
+    path:   any[],
+  ): Promise<void> {
+    const labelOf = (id?: string | null) =>
+      ((doc.nodes.find((n) => n.id === id)?.data ?? {}) as { label?: string }).label?.trim() || null;
+
+    const next = [...path];
+    if (result.menuChoice) {
+      next.push({ nodeId: result.menuChoice.nodeId, label: result.menuChoice.nodeLabel, chose: result.menuChoice.label });
+    }
+    for (const action of result.actions) {
+      if (action.effect?.summary) {
+        next.push({ nodeId: action.nodeId, label: labelOf(action.nodeId), chose: action.effect.summary });
+      }
+    }
+
+    const finished = result.status !== 'awaiting_input';
+    await this.prisma.flowRun.update({
+      where: { id: runId },
+      data: {
+        variables:     result.variables as any,
+        path:          next as any,
+        lastNodeId:    result.stoppedAtNodeId,
+        lastNodeLabel: labelOf(result.stoppedAtNodeId),
+        ...(finished ? { status: result.handoff ? 'HANDOFF' : 'COMPLETED', endedAt: new Date() } : {}),
+      },
+    }).catch((err: any) => this.logger.error(`Could not record flow run ${runId}: ${err?.message ?? err}`));
+  }
+
   // ── Chatbot flow execution ──────────────────────────────────────────────────
 
   private async executeFlow(
@@ -537,8 +603,16 @@ export class InboundPipelineService {
           select: { id: true, trigger: true, keywords: true, nodes: true, edges: true },
         });
 
+        // Someone sending three messages in a row must not restart the greeting three
+        // times, and the same person enquiring again next week must get the flow afresh.
+        // Which of those this flow wants is set on its Start step.
+        const candidates: typeof activeFlows = [];
+        for (const f of activeFlows) {
+          if (await this.canStartAgain(f.id, f.nodes, contact.id)) candidates.push(f);
+        }
+
         // Priority 1: KEYWORD
-        let matched: typeof activeFlows[0] | undefined = activeFlows.find(
+        let matched: typeof activeFlows[0] | undefined = candidates.find(
           (f) => f.trigger === 'KEYWORD' &&
             (f.keywords as string[]).some((kw: string) => {
               const k = kw.toLowerCase().trim();
@@ -551,7 +625,7 @@ export class InboundPipelineService {
 
         // Priority 2: FIRST_MESSAGE
         if (!matched) {
-          const firstMsgFlow = activeFlows.find((f) => f.trigger === 'FIRST_MESSAGE');
+          const firstMsgFlow = candidates.find((f) => f.trigger === 'FIRST_MESSAGE');
           if (firstMsgFlow) {
             const msgCount = await this.prisma.message.count({ where: { conversationId: conversation.id } });
             if (msgCount <= 1) matched = firstMsgFlow;
@@ -559,7 +633,7 @@ export class InboundPipelineService {
         }
 
         // Priority 3: INBOUND catch-all
-        if (!matched) matched = activeFlows.find((f) => f.trigger === 'INBOUND');
+        if (!matched) matched = candidates.find((f) => f.trigger === 'INBOUND');
         if (!matched) return false;
 
         flowId     = matched.id;
@@ -580,6 +654,30 @@ export class InboundPipelineService {
     }
 
     const doc    = toFlowDocument(flow.nodes, flow.edges);
+
+    // One row per journey through the flow, and the only place a customer's answers
+    // survive: the conversation columns cannot keep them, because activeNodeId is
+    // overwritten at every step and flowVars is cleared the moment the flow ends.
+    // Nothing had ever written one, which is why Export responses had nothing in it.
+    const openRun = isResuming
+      ? await this.prisma.flowRun.findFirst({
+          where:   { conversationId: conversation.id, flowId: flow.id, status: 'IN_PROGRESS' },
+          orderBy: { startedAt: 'desc' },
+          select:  { id: true, path: true },
+        })
+      : null;
+    const runId = openRun?.id ?? (await this.prisma.flowRun.create({
+      data: {
+        tenantId, businessId,
+        contactId:      contact.id,
+        conversationId: conversation.id,
+        flowId:         flow.id,
+        flowName:       flow.name,
+        variables:      vars as any,
+      },
+      select: { id: true },
+    })).id;
+
     const result = await runFlowStep(doc, {
       fromNodeId,
       input:     isResuming ? (inboundText ?? '') : undefined,
@@ -600,6 +698,54 @@ export class InboundPipelineService {
           return graded.score != null && graded.label
             ? { score: graded.score, label: graded.label }
             : null;
+        },
+
+        // Scoring, tagging and moving a lead all need a lead to exist, and nothing in a
+        // flow could ever make one — so a chatbot that collected a name, a stream and a
+        // city left all of it in the thread and the pipeline stayed empty.
+        createLead: async (node, nodeVars) => {
+          const render = (t?: string) =>
+            (t ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, k) => nodeVars[k] ?? '').trim();
+
+          if (node.skipIfOpen) {
+            const open = await this.prisma.lead.findFirst({
+              where:  { contactId: contact.id, businessId: conversation.businessId, stage: { outcome: 'OPEN' } },
+              select: { id: true },
+            });
+            if (open) return 'They already had an open enquiry, so none was opened';
+          }
+
+          // A lead has to sit in a stage, and stages belong to the workspace rather than
+          // to one of its numbers.
+          const stage = node.stageName?.trim()
+            ? await this.prisma.pipelineStage.findFirst({
+                where:  { tenantId: conversation.tenantId, name: { equals: node.stageName.trim(), mode: 'insensitive' } },
+                select: { id: true, name: true },
+              })
+            : await this.prisma.pipelineStage.findFirst({
+                where:   { tenantId: conversation.tenantId, enabled: true },
+                orderBy: [{ isDefault: 'desc' }, { order: 'asc' }],
+                select:  { id: true, name: true },
+              });
+          if (!stage) {
+            this.logger.warn(`Flow ${flow.id} wanted to open an enquiry but this workspace has no pipeline stage`);
+            return 'This workspace has no pipeline stage yet, so no enquiry was opened';
+          }
+
+          const lead = await this.prisma.lead.create({
+            data: {
+              tenantId:    conversation.tenantId,
+              businessId:  conversation.businessId,
+              contactId:   contact.id,
+              stageId:     stage.id,
+              title:       render(node.title) || `${contact.name || contact.phone} — ${flow.name}`,
+              qualifiedBy: 'CHATBOT',
+            },
+            select: { id: true },
+          });
+          // Left in the variables so a later step can refer to the enquiry it just opened.
+          nodeVars.leadId = lead.id;
+          return `Opened an enquiry in ${stage.name}`;
         },
 
         tagContact: async (node) => {
@@ -737,6 +883,8 @@ export class InboundPipelineService {
         }
       }
     }
+
+    await this.recordRun(runId, doc, result, Array.isArray(openRun?.path) ? openRun.path as any[] : []);
 
     // Persist / clear session state.
     if (creds && result.status === 'awaiting_input' && result.awaitingQuestionId) {

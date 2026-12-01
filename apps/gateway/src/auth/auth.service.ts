@@ -73,6 +73,15 @@ function escapeHtml(v: string): string {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 }
 
+/** The pipeline a workspace starts with. Renamed and reordered on the Lead stages screen. */
+const DEFAULT_STAGES = [
+  { name: 'New',       color: 'slate',   order: 0, isDefault: true,  outcome: 'OPEN' as const },
+  { name: 'Contacted', color: 'sky',     order: 1, isDefault: false, outcome: 'OPEN' as const },
+  { name: 'Qualified', color: 'emerald', order: 2, isDefault: false, outcome: 'OPEN' as const },
+  { name: 'Won',       color: 'green',   order: 3, isDefault: false, outcome: 'WON'  as const },
+  { name: 'Lost',      color: 'rose',    order: 4, isDefault: false, outcome: 'LOST' as const },
+];
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -369,6 +378,14 @@ export class AuthService {
       // screen they had just been sent to, for a thing they had already named.
       await tx.business.create({
         data: { tenantId: tenant.id, name: dto.workspaceName, slug },
+      });
+
+      // And a pipeline, for the same reason. A lead cannot exist without a stage to sit
+      // in, and stages were only ever made by hand on the Lead stages screen — so a new
+      // workspace could not have a lead at all: not from the Add lead button, not from a
+      // chatbot flow, not from an import. The names are ordinary enough to rename.
+      await tx.pipelineStage.createMany({
+        data: DEFAULT_STAGES.map((stage) => ({ ...stage, tenantId: tenant.id })),
       });
 
       if (starterPlan) {

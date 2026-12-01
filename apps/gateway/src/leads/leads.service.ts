@@ -136,7 +136,7 @@ export class LeadsService {
     return {
       stages, agents, tags,
       scoreLabels:  ['COLD', 'WARM', 'HOT', 'QUALIFIED'],
-      qualifiedBy:  ['AI', 'MANUAL', 'IMPORT', 'API'],
+      qualifiedBy:  ['AI', 'CHATBOT', 'MANUAL', 'IMPORT', 'API'],
       outcomes:     ['OPEN', 'WON', 'LOST'],
       sorts: Object.keys(LEAD_SORTS),
       columns: LEAD_COLUMNS.map((c) => ({ key: c.key, label: c.label })),

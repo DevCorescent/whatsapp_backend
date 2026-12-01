@@ -19,6 +19,7 @@ export type NodeKind =
   | "delay"
   | "set_variable"
   | "handoff"
+  | "create_lead"
   | "qualify_lead"
   | "tag"
   | "lead_stage"
@@ -36,9 +37,21 @@ export type TriggerType =
   | "LEAD_CLOSED"
   | "WEBHOOK";
 
+/** How often one customer may set the same flow running again. */
+export type FlowRerun = "always" | "once" | "after";
+
 export interface StartNodeData {
   label?: string;
   triggerType?: TriggerType;
+  /**
+   * "always" re-runs on every matching message, which is what an enquiry bot wants for
+   * a customer coming back next week and the last thing it wants for someone sending
+   * four messages in a row. "after" is the middle ground: a gap of silence counts as a
+   * fresh enquiry, anything sooner is treated as the same one.
+   */
+  rerun?: FlowRerun;
+  /** Minutes of quiet before the same customer may start this flow again. */
+  rerunAfterMinutes?: number;
 }
 
 export interface MessageNodeData {
@@ -264,6 +277,24 @@ export interface NotifyNodeData {
   body?: string;
 }
 
+/**
+ * Opens a new enquiry for this customer.
+ *
+ * Nothing in a flow could create one before: the engine could score a lead, move it and
+ * tag it, all of which need a lead to already exist, and none was ever made from a
+ * conversation. So a chatbot that collected a name, a stream and a city left it in the
+ * thread, and the pipeline stayed empty.
+ */
+export interface CreateLeadNodeData {
+  label?: string;
+  /** The enquiry's title. Supports {{variables}}; falls back to the flow's name. */
+  title?: string;
+  /** Pipeline stage to open it in, by name. Defaults to the first stage. */
+  stageName?: string;
+  /** Skip when this customer already has an open enquiry, instead of opening a second. */
+  skipIfOpen?: boolean;
+}
+
 export interface NodeDataMap {
   start: StartNodeData;
   message: MessageNodeData;
@@ -275,6 +306,7 @@ export interface NodeDataMap {
   delay: DelayNodeData;
   set_variable: SetVariableNodeData;
   handoff: HandoffNodeData;
+  create_lead: CreateLeadNodeData;
   qualify_lead: QualifyLeadNodeData;
   tag: TagNodeData;
   lead_stage: LeadStageNodeData;
