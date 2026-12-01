@@ -32,6 +32,15 @@ export class CatalogueController {
     return this.svc.products(scope, { integrationId, search, after });
   }
 
+  @Get('available')
+  @ApiOperation({ summary: 'Catalogues on this number\'s WhatsApp account' })
+  available(
+    @CurrentTenant() scope: TenantScope,
+    @Query('integrationId') integrationId?: string,
+  ) {
+    return this.svc.available(scope, integrationId);
+  }
+
   @Post('connect')
   @RequiresPermission('settings.manage')
   @HttpCode(HttpStatus.OK)
@@ -40,8 +49,10 @@ export class CatalogueController {
     @CurrentTenant() scope: TenantScope,
     @Body() body: { catalogId?: string; integrationId?: string },
   ) {
-    requireFields(body, ['catalogId']);
-    return this.svc.connect(scope, body as { catalogId: string; integrationId?: string });
+    // No id means "the one this number's account already has" — see connect(). Asking a
+    // business owner to find a Catalogue ID in Commerce Manager is asking most of them to
+    // give up, so it is optional rather than required.
+    return this.svc.connect(scope, body ?? {});
   }
 
   @Delete('connect')

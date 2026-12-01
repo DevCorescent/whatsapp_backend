@@ -58,15 +58,74 @@ export class CatalogueService {
   }
 
   /**
-   * Points a number at a catalogue, after checking Meta agrees it exists and is readable.
+   * The catalogues this number's WhatsApp account already has.
    *
-   * Verified rather than trusted: a mistyped id stored now would surface much later as an
-   * empty product list, with nothing to say which of the two was wrong.
+   * Meta knows this, and asking it is the whole point: the screen used to want a
+   * Catalogue ID typed in from Commerce Manager, which is a number an ordinary business
+   * owner has no way to produce. The account the number belongs to is linked to its
+   * catalogues at Meta's end, so we read them from there and let someone pick by name.
    */
-  async connect(scope: TenantScope, body: { catalogId: string; integrationId?: string }) {
+  async available(scope: TenantScope, integrationId?: string) {
+    const { row, token } = await this.integration(scope, integrationId);
+    if (!row.whatsappBusinessId) {
+      return { catalogues: [], error: 'This number has no WhatsApp Business Account on record.' };
+    }
+
+    const res = await fetch(
+      `https://graph.facebook.com/${WA_API_VERSION}/${row.whatsappBusinessId}` +
+      `/product_catalogs?fields=id,name`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const json = await res.json().catch(() => null);
+    if (!res.ok) {
+      // Not an error the person reading this can act on by retrying, so it is reported
+      // rather than thrown: the screen still needs to render its switch.
+      this.logger.warn(
+        `Could not list catalogues for WABA ${row.whatsappBusinessId}: ${json?.error?.message ?? res.status}`,
+      );
+      return {
+        catalogues: [],
+        error: json?.error?.message ?? 'Meta would not list the catalogues for this account.',
+      };
+    }
+
+    const catalogues = ((json?.data ?? []) as Record<string, unknown>[]).map((c) => ({
+      id:   String(c.id),
+      name: (c.name as string) ?? null,
+    }));
+    return { catalogues, error: null as string | null, connected: row.catalogId };
+  }
+
+  /**
+   * Points a number at a catalogue.
+   *
+   * With no id, the one on the number's own WhatsApp account is used — which is what
+   * almost everyone wants and the only version a non-technical owner can complete. An id
+   * may still be given for an account that holds several, and it is checked with Meta
+   * either way: a wrong one stored now would surface much later as an empty product list,
+   * with nothing to say which of the two was wrong.
+   */
+  async connect(scope: TenantScope, body: { catalogId?: string; integrationId?: string }) {
     const { row, token } = await this.integration(scope, body.integrationId);
-    const catalogId = body.catalogId?.trim();
-    if (!catalogId) throw new BadRequestException('catalogId is required.');
+    let catalogId = body.catalogId?.trim();
+
+    if (!catalogId) {
+      const found = await this.available(scope, body.integrationId);
+      if (found.error) throw new BadRequestException(found.error);
+      if (found.catalogues.length === 0) {
+        throw new BadRequestException(
+          'This WhatsApp account has no catalogue yet. Create one in Meta Commerce Manager, ' +
+          'then switch this on again.',
+        );
+      }
+      if (found.catalogues.length > 1) {
+        throw new BadRequestException(
+          `This account has ${found.catalogues.length} catalogues, so pick one: ` +
+          found.catalogues.map((c) => c.name ?? c.id).join(', '),
+        );
+      }
+      catalogId = found.catalogues[0].id;
+    }
 
     const res = await fetch(
       `https://graph.facebook.com/${WA_API_VERSION}/${catalogId}?fields=id,name`,
@@ -76,7 +135,7 @@ export class CatalogueService {
       const body2 = await res.json().catch(() => null);
       throw new BadRequestException(
         body2?.error?.message ??
-        'Meta could not read that catalogue. Check the id, and that this number\'s business owns it.',
+        'Meta could not read that catalogue. Check that this number\'s business owns it.',
       );
     }
     const meta = (await res.json()) as { id: string; name?: string };
