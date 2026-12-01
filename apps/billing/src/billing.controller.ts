@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Patch, Body, Query, Headers, RawBody,
+  Controller, Get, Post, Put, Patch, Body, Query, Headers, RawBody,
   UseGuards, HttpCode, HttpStatus, Req,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
@@ -70,6 +70,29 @@ export class BillingController {
    * POST /billing/verify-payment — verify a Razorpay payment signature and
    * activate the subscription or apply a plan change.
    */
+
+  @Get('ai-credits')
+  @ApiOperation({ summary: 'AI credits left, and the packs on offer' })
+  aiCredits(@CurrentTenant() scope: TenantScope) {
+    return this.svc.aiCredits(scope);
+  }
+
+  @Post('ai-credits/order')
+  @ApiOperation({ summary: 'Start paying for a pack of extra AI credits' })
+  createAiCreditOrder(@CurrentTenant() scope: TenantScope, @Body('packId') packId: string) {
+    return this.svc.createAiCreditOrder(scope, packId);
+  }
+
+  @Put('ai-credits/order')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Hand over the credits once Razorpay confirms the payment' })
+  confirmAiCreditOrder(
+    @CurrentTenant() scope: TenantScope,
+    @Body() body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+  ) {
+    return this.svc.verifyAiCreditPayment(scope, body);
+  }
+
   @Post('verify-payment')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)

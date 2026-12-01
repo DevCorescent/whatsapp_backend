@@ -41,9 +41,12 @@ export class KnowledgeService {
       throw new ForbiddenException('AI is not on your plan');
     }
     const aiCredits: number    = plan?.aiCredits    ?? 0;
-    const aiCreditsUsed: number = (sub as any)?.aiCreditsUsed ?? 0;
-    if (aiCredits > 0 && aiCreditsUsed >= aiCredits) {
-      throw new ForbiddenException('AI credits exhausted for this billing period');
+    const aiCreditsUsed: number = (sub as any)?.aiCreditsUsed  ?? 0;
+    const aiCreditsExtra: number = (sub as any)?.aiCreditsExtra ?? 0;
+    // Bought credits count too: an account that has paid for more is not out of credits
+    // just because the plan's own allowance is gone.
+    if (aiCredits > 0 && aiCreditsUsed >= aiCredits && aiCreditsExtra <= 0) {
+      throw new ForbiddenException('AI credits are used up for this period. Buy more from Billing, or wait for the plan to renew.');
     }
     if (scope.userId) {
       const user = await this.prisma.user.findUnique({
@@ -59,10 +62,23 @@ export class KnowledgeService {
   }
 
   private async chargeAiCredit(scope: TenantScope): Promise<void> {
+    // The plan's own allowance first, then anything bought. Bought credits are taken off
+    // the balance rather than counted as usage, because a renewal zeroes usage and must
+    // not take paid-for credits with it.
+    const sub = await this.prisma.subscription.findUnique({
+      where:  { tenantId: scope.tenantId },
+      select: { aiCreditsUsed: true, aiCreditsExtra: true, plan: { select: { aiCredits: true } } },
+    });
+    const included  = (sub as any)?.plan?.aiCredits ?? 0;
+    const used      = (sub as any)?.aiCreditsUsed ?? 0;
+    const fromExtra = included > 0 && used >= included;
+
     await Promise.all([
       this.prisma.subscription.updateMany({
         where: { tenantId: scope.tenantId },
-        data:  { aiCreditsUsed: { increment: 1 } } as any,
+        data:  (fromExtra
+          ? { aiCreditsExtra: { decrement: 1 } }
+          : { aiCreditsUsed:  { increment: 1 } }) as any,
       }),
       scope.userId
         ? this.prisma.user.updateMany({

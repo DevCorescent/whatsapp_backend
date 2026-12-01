@@ -1,10 +1,12 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope, MessageRatesService } from '@lib/common';
+import { TenantScope, MessageRatesService, AI_CREDIT_PACKS, aiCreditPack } from '@lib/common';
 import { nextRenewalPeriod } from './renewal-period';
 
 @Injectable()
 export class BillingService {
+  private readonly logger = new Logger(BillingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly rates:  MessageRatesService,
@@ -224,7 +226,15 @@ export class BillingService {
         messages: { label: 'Messages sent this period', used: messages, limit: plan?.maxMsgPerMonth ?? 0 },
         campaigns:{ label: 'Campaigns this period', used: campaigns, limit: plan?.maxCampaigns ?? 0 },
         storage:  { label: 'Storage (MB)', used: storageMb, limit: plan?.maxStorageMb ?? 0 },
-        ai:       { label: 'AI credits', used: sub.aiCreditsUsed ?? 0, limit: plan?.aiCredits ?? 0 },
+        // Two pools, reported as two numbers. The plan's allowance is what resets each
+        // period; bought credits are a balance that does not, so folding them into one
+        // bar would say neither thing clearly.
+        ai: {
+          label: 'AI credits',
+          used:  sub.aiCreditsUsed ?? 0,
+          limit: plan?.aiCredits ?? 0,
+          extra: (sub as any).aiCreditsExtra ?? 0,
+        },
       },
     };
   }
@@ -960,7 +970,167 @@ export class BillingService {
     return this.createRazorpayOrder(scope, amountMinor, currency);
   }
 
-  async createRazorpayOrder(scope: TenantScope, amountMinor: number, currency = 'INR') {
+  /** The packs on offer, and what this account has left. */
+  async aiCredits(scope: TenantScope) {
+    const sub = await this.prisma.subscription.findUnique({
+      where:   { tenantId: scope.tenantId },
+      include: { plan: { select: { aiCredits: true, aiEnabled: true } } },
+    });
+    const included = sub?.plan?.aiCredits ?? 0;
+    const used     = sub?.aiCreditsUsed ?? 0;
+    const extra    = (sub as any)?.aiCreditsExtra ?? 0;
+    return {
+      packs: AI_CREDIT_PACKS,
+      aiEnabled: Boolean(sub?.plan?.aiEnabled),
+      included,
+      used,
+      extra,
+      remaining: Math.max(0, included - used) + extra,
+      hasRazorpay: Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']),
+    };
+  }
+
+  /**
+   * An order for one pack of extra credits.
+   *
+   * Priced from the pack list on this side, never from the request: a price that arrives
+   * with the order is a price the buyer can choose.
+   */
+  async createAiCreditOrder(scope: TenantScope, packId: string) {
+    const pack = aiCreditPack(packId);
+    if (!pack) throw new BadRequestException('That credit pack does not exist.');
+
+    const sub = await this.prisma.subscription.findUnique({
+      where:   { tenantId: scope.tenantId },
+      include: { plan: { select: { aiEnabled: true } } },
+    });
+    if (!sub?.plan?.aiEnabled) {
+      throw new BadRequestException('This plan has no AI, so extra credits would do nothing. Upgrade first.');
+    }
+
+    const order = await this.createRazorpayOrder(scope, pack.priceMinor, 'INR', {
+      receipt: `aicredits-${scope.tenantId}-${Date.now()}`,
+      notes:   { tenantId: scope.tenantId, purpose: 'ai_credits', packId: pack.id },
+    }) as { id: string; amount: number; currency: string };
+
+    return {
+      orderId:  order.id,
+      amount:   order.amount,
+      currency: order.currency,
+      keyId:    process.env['RAZORPAY_KEY_ID'],
+      credits:  pack.credits,
+      packId:   pack.id,
+    };
+  }
+
+  /**
+   * Hand over the credits once Razorpay says they were paid for.
+   *
+   * The signature alone is not enough — it proves the response was not tampered with, not
+   * that this order was for these credits — so the order is read back from Razorpay and
+   * its amount, currency and notes have to match the pack. The Payment row's unique
+   * provider id is what stops a replay granting them twice, and is also why the webhook
+   * can safely do the same work when someone closes the browser mid-payment.
+   */
+  async verifyAiCreditPayment(
+    scope: TenantScope,
+    body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+  ) {
+    const crypto = await import('crypto');
+    const keySecret = process.env['RAZORPAY_KEY_SECRET'] ?? '';
+    const expected = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
+      .digest('hex');
+    if (expected !== body.razorpay_signature) {
+      throw new BadRequestException('Invalid payment signature');
+    }
+
+    const already = await this.prisma.payment.findUnique({
+      where:  { providerPaymentId: body.razorpay_payment_id },
+      select: { tenantId: true },
+    });
+    if (already) {
+      if (already.tenantId !== scope.tenantId) {
+        throw new BadRequestException('This payment has already been applied');
+      }
+      const now = await this.aiCredits(scope);
+      return { applied: true, alreadyApplied: true, remaining: now.remaining };
+    }
+
+    const keyId = process.env['RAZORPAY_KEY_ID'];
+    if (!keyId || !keySecret) throw new BadRequestException('Razorpay not configured');
+    const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const res = await fetch(
+      `https://api.razorpay.com/v1/orders/${encodeURIComponent(body.razorpay_order_id)}`,
+      { headers: { Authorization: `Basic ${auth}` }, cache: 'no-store' },
+    );
+    if (!res.ok) throw new BadRequestException('Unable to verify this payment with Razorpay');
+    const order = await res.json() as {
+      amount: number; currency: string; status: string; notes?: Record<string, string>;
+    };
+
+    const pack = aiCreditPack(order.notes?.packId ?? '');
+    if (
+      order.status !== 'paid' ||
+      order.currency !== 'INR' ||
+      !pack ||
+      order.amount !== pack.priceMinor ||
+      order.notes?.purpose !== 'ai_credits' ||
+      order.notes?.tenantId !== scope.tenantId
+    ) {
+      throw new BadRequestException('Payment does not match a credit pack for this account');
+    }
+
+    await this.grantAiCredits(scope.tenantId, pack.credits, {
+      paymentId: body.razorpay_payment_id,
+      orderId:   body.razorpay_order_id,
+      amountMinor: order.amount,
+    });
+
+    const now = await this.aiCredits(scope);
+    return { applied: true, credits: pack.credits, remaining: now.remaining };
+  }
+
+  /** Adds the credits and records what was paid, at most once per Razorpay payment. */
+  private async grantAiCredits(
+    tenantId: string,
+    credits: number,
+    payment: { paymentId: string; orderId?: string; amountMinor: number },
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.payment.create({
+          data: {
+            tenantId,
+            provider:          'razorpay',
+            providerPaymentId: payment.paymentId,
+            orderId:           payment.orderId ?? null,
+            amountMinor:       payment.amountMinor,
+            currency:          'inr',
+            purpose:           'ai_credits',
+          },
+        });
+        await tx.subscription.update({
+          where: { tenantId },
+          data:  { aiCreditsExtra: { increment: credits } } as any,
+        });
+      });
+      this.logger.log(`Granted ${credits} AI credits to tenant ${tenantId} for payment ${payment.paymentId}`);
+    } catch (err: any) {
+      // The unique provider id is the guard; a second attempt for the same payment lands
+      // here and has nothing left to do.
+      if (err?.code === 'P2002') return;
+      throw err;
+    }
+  }
+
+  async createRazorpayOrder(
+    scope: TenantScope,
+    amountMinor: number,
+    currency = 'INR',
+    opts: { receipt?: string; notes?: Record<string, string> } = {},
+  ) {
     if (amountMinor <= 0) throw new BadRequestException('Amount must be positive');
 
     const razorpayKeyId  = process.env['RAZORPAY_KEY_ID'];
@@ -975,10 +1145,10 @@ export class BillingService {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        amount:          amountMinor,
+        amount:   amountMinor,
         currency,
-        receipt:         `wallet-${scope.tenantId}-${Date.now()}`,
-        notes:           { tenantId: scope.tenantId },
+        receipt:  opts.receipt ?? `wallet-${scope.tenantId}-${Date.now()}`,
+        notes:    opts.notes   ?? { tenantId: scope.tenantId },
       }),
     });
 
@@ -1020,31 +1190,129 @@ export class BillingService {
     const amountMinor = payment.amount as number;
     if (!tenantId || !amountMinor) return;
 
-    const idempotencyKey = `razorpay:${payment.id}`;
-    const existing = await this.prisma.walletTransaction.findUnique({ where: { idempotencyKey } });
-    if (existing) return; // already applied
+    // Not every captured payment is money for the wallet. A credit pack is paid for
+    // directly and has to land as credits — putting it in the wallet would both give the
+    // customer nothing they asked for and leave them with a balance they did not want.
+    if (payment.notes?.purpose === 'ai_credits') {
+      const pack = aiCreditPack(payment.notes?.packId ?? '');
+      if (!pack || pack.priceMinor !== amountMinor) {
+        this.logger.error(
+          `Captured AI credit payment ${payment.id} does not match pack ${payment.notes?.packId} — not granted`,
+        );
+        return;
+      }
+      await this.grantAiCredits(tenantId, pack.credits, {
+        paymentId: payment.id, orderId: payment.order_id, amountMinor,
+      });
+      return;
+    }
 
-    await this.prisma.$transaction(async tx => {
-      const wallet = await tx.wallet.upsert({
-        where:  { tenantId },
-        create: { tenantId, balanceMinor: 0 },
-        update: {},
-      });
-      const newBalance = wallet.balanceMinor + amountMinor;
-      await tx.wallet.update({ where: { tenantId }, data: { balanceMinor: newBalance } });
-      await tx.walletTransaction.create({
-        data: {
-          tenantId,
-          type:             'TOPUP',
-          amountMinor,
-          balanceAfterMinor: newBalance,
-          description:      `Razorpay payment ${payment.id}`,
-          referenceType:    'razorpay_payment',
-          referenceId:      payment.id,
-          idempotencyKey,
-        },
-      });
+    await this.creditWalletOnce(tenantId, payment.id, amountMinor);
+  }
+
+  /**
+   * Put a paid-for top-up into the wallet, at most once.
+   *
+   * Shared by the webhook and by the screen's own confirmation, because both can arrive
+   * and either may be first: the browser confirms as soon as the payment window closes,
+   * and Razorpay's webhook turns up whether or not the browser is still open. The
+   * idempotency key is the payment, so whichever is second does nothing.
+   *
+   * @returns the balance after, in paise.
+   */
+  private async creditWalletOnce(tenantId: string, paymentId: string, amountMinor: number): Promise<number> {
+    const idempotencyKey = `razorpay:${paymentId}`;
+    const existing = await this.prisma.walletTransaction.findUnique({
+      where:  { idempotencyKey },
+      select: { balanceAfterMinor: true },
     });
+    if (existing) return existing.balanceAfterMinor;
+
+    try {
+      return await this.prisma.$transaction(async tx => {
+        const wallet = await tx.wallet.upsert({
+          where:  { tenantId },
+          create: { tenantId, balanceMinor: 0 },
+          update: {},
+        });
+        const newBalance = wallet.balanceMinor + amountMinor;
+        await tx.wallet.update({ where: { tenantId }, data: { balanceMinor: newBalance } });
+        await tx.walletTransaction.create({
+          data: {
+            tenantId,
+            type:             'TOPUP',
+            amountMinor,
+            balanceAfterMinor: newBalance,
+            description:      `Razorpay payment ${paymentId}`,
+            referenceType:    'razorpay_payment',
+            referenceId:      paymentId,
+            idempotencyKey,
+          },
+        });
+        return newBalance;
+      });
+    } catch (err: any) {
+      // Both arrived at once; the other one won.
+      if (err?.code === 'P2002') {
+        const row = await this.prisma.walletTransaction.findUnique({
+          where:  { idempotencyKey },
+          select: { balanceAfterMinor: true },
+        });
+        if (row) return row.balanceAfterMinor;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Credit a top-up as soon as the payment window closes, rather than waiting.
+   *
+   * The wallet screen has always posted the Razorpay result back after paying and there
+   * was no route to receive it, so a top-up that went through showed an error and the
+   * money appeared minutes later when the webhook arrived. As with the credit packs, the
+   * signature only proves the response is untampered, so the order is read back from
+   * Razorpay and has to be a paid order belonging to this account.
+   */
+  async confirmWalletTopUp(
+    scope: TenantScope,
+    body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+  ) {
+    const crypto = await import('crypto');
+    const keyId     = process.env['RAZORPAY_KEY_ID'];
+    const keySecret = process.env['RAZORPAY_KEY_SECRET'];
+    if (!keyId || !keySecret) throw new BadRequestException('Razorpay not configured');
+
+    const expected = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
+      .digest('hex');
+    if (expected !== body.razorpay_signature) {
+      throw new BadRequestException('Invalid payment signature');
+    }
+
+    const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const res = await fetch(
+      `https://api.razorpay.com/v1/orders/${encodeURIComponent(body.razorpay_order_id)}`,
+      { headers: { Authorization: `Basic ${auth}` }, cache: 'no-store' },
+    );
+    if (!res.ok) throw new BadRequestException('Unable to verify this payment with Razorpay');
+    const order = await res.json() as {
+      amount: number; currency: string; status: string; notes?: Record<string, string>;
+    };
+
+    if (
+      order.status !== 'paid' ||
+      order.notes?.tenantId !== scope.tenantId ||
+      // A credit pack is paid for the same way and must not land as wallet money.
+      order.notes?.purpose === 'ai_credits'
+    ) {
+      throw new BadRequestException('Payment does not match a wallet top-up for this account');
+    }
+
+    const balanceMinor = await this.creditWalletOnce(
+      scope.tenantId, body.razorpay_payment_id, order.amount,
+    );
+    return { balanceMinor };
   }
 
   // ── Stripe checkout ────────────────────────────────────────────────────────

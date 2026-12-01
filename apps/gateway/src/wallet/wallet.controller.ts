@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Patch, Post, Body, Query, UseGuards,
+  Controller, Get, Patch, Post, Put, Body, Query, UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard, CurrentTenant, TenantScope, PermissionGuard, RequiresPermission } from '@lib/common';
@@ -61,5 +61,19 @@ export class WalletController {
     @Body('currency') currency?: string,
   ) {
     return this.svc.createWalletTopUpOrder(scope, amountMinor, currency);
+  }
+
+  /**
+   * The screen has always posted the Razorpay result back here after paying, and this
+   * route did not exist — so a top-up that went through showed an error, and the balance
+   * only appeared later when Razorpay sent its webhook.
+   */
+  @Put('topup')
+  @HttpCode(HttpStatus.OK)
+  confirmTopup(
+    @CurrentTenant() scope: TenantScope,
+    @Body() body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+  ) {
+    return this.svc.confirmWalletTopUp(scope, body);
   }
 }

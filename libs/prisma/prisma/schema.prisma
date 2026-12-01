@@ -1505,6 +1505,11 @@ model Subscription {
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   aiCreditsUsed      Int                @default(0)
+  /// Credits bought on top of the plan allowance, spent only once it runs out.
+  ///
+  /// Not reset by a renewal: somebody who paid for a thousand replies has a thousand
+  /// replies, not a thousand replies before Tuesday.
+  aiCreditsExtra     Int                @default(0)
   cancelAtPeriodEnd  Boolean            @default(false)
   /// Set when a super-admin assigned this plan by hand and Stripe cannot know
   /// about it — an offline-invoiced custom tier with no Stripe price.
