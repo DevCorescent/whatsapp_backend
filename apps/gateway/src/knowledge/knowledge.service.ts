@@ -277,9 +277,41 @@ export class KnowledgeService {
     };
   }
 
-  async generateDocFaqs(scope: TenantScope, docId: string, force = false) {
+  /**
+   * Generate FAQs for a document.
+   *
+   * Two modes, because the screen uses two. `mode: 'questions'` proposes questions only
+   * and returns them for the editor to answer one at a time — which is what the Generate
+   * and "One more" buttons have always asked for, and what this endpoint silently
+   * ignored: it read `force` alone, generated a whole list of question-and-answer pairs,
+   * and returned a shape with no `questions` in it. The editor read `questions` off that,
+   * got nothing, and appeared to do nothing at all.
+   */
+  async generateDocFaqs(
+    scope: TenantScope,
+    docId: string,
+    body: { force?: boolean; mode?: string; existing?: string[]; count?: number; style?: any } | boolean = {},
+  ) {
+    const opts = typeof body === 'boolean' ? { force: body } : (body ?? {});
+    const force = Boolean(opts.force);
     const doc  = await this.getDoc(scope, docId);
     const meta = (doc.metadata ?? {}) as Record<string, any>;
+
+    if (opts.mode === 'questions') {
+      if (!doc.content) {
+        throw new BadRequestException('Document has no content to draw questions from.');
+      }
+      await this.guardAiAccess(scope);
+      const questions = await this.ai.proposeQuestions(
+        [{ name: doc.name, content: doc.content }],
+        { count: opts.count, existing: opts.existing, style: opts.style },
+      );
+      await this.chargeAiCredit(scope);
+      // Not written to the document: these are a proposal, and the editor persists them
+      // as each one is answered. Storing them now would make a run the author abandoned
+      // look like a list they had kept.
+      return { questions, docId };
+    }
 
     if (!force && meta.faqs?.length > 0) {
       return { faqs: meta.faqs, generatedAt: meta.faqUpdatedAt ?? null, truncated: false, cached: true };
@@ -309,7 +341,13 @@ export class KnowledgeService {
     return { faqs, generatedAt, truncated, cached: false };
   }
 
-  async saveFaqState(scope: TenantScope, docId: string, faqs: any[]) {
+  /**
+   * Save the list, and the style it is to be written in.
+   *
+   * The style came with every save from the screen and was dropped here, so changing the
+   * length or the language appeared to save and was gone on the next load.
+   */
+  async saveFaqState(scope: TenantScope, docId: string, faqs: any[], style?: any) {
     const doc  = await this.getDoc(scope, docId);
     const meta = (doc.metadata ?? {}) as Record<string, any>;
     const updatedAt = new Date().toISOString();
@@ -319,17 +357,40 @@ export class KnowledgeService {
         metadata: {
           ...(meta as any),
           faqs,
+          ...(style ? { faqStyle: style } : {}),
           faqUpdatedAt: updatedAt,
         },
       },
     });
-    return { faqs, generatedAt: updatedAt, style: meta.faqStyle ?? null, truncated: meta.faqTruncated ?? false };
+    return {
+      faqs,
+      generatedAt: updatedAt,
+      style: style ?? meta.faqStyle ?? null,
+      truncated: meta.faqTruncated ?? false,
+    };
   }
 
-  async answerDocFaq(scope: TenantScope, docId: string, index: number) {
+  /**
+   * Answer one question and keep the list it belongs to.
+   *
+   * `faqs` is the list as it stands on screen, and taking it is what makes the editor
+   * work at all: questions are proposed into the browser and answered one by one, so a
+   * freshly proposed row does not exist on the server yet. Answering by index against the
+   * stored copy could only ever say "FAQ index out of range" — which is exactly what
+   * generating a batch and watching nothing happen looked like.
+   */
+  async answerDocFaq(
+    scope: TenantScope,
+    docId: string,
+    index: number,
+    incoming?: any[],
+    style?: any,
+  ) {
     const doc  = await this.getDoc(scope, docId);
     const meta = (doc.metadata ?? {}) as Record<string, any>;
-    const faqs = (meta.faqs ?? []) as any[];
+    const faqs = Array.isArray(incoming) && incoming.length > 0
+      ? incoming.map((f) => ({ ...f }))
+      : ((meta.faqs ?? []) as any[]).map((f) => ({ ...f }));
 
     if (index < 0 || index >= faqs.length) {
       throw new BadRequestException('FAQ index out of range');
@@ -338,13 +399,20 @@ export class KnowledgeService {
 
     await this.guardAiAccess(scope);
     const faq    = faqs[index];
-    const answer = await this.ai.answerQuestion(faq.question, doc.content);
+    const answer = await this.ai.answerQuestion(faq.question, doc.content, style ?? meta.faqStyle);
     await this.chargeAiCredit(scope);
     faqs[index]  = { ...faq, answer };
 
     await this.prisma.knowledgeDoc.update({
       where: { id: docId },
-      data:  { metadata: { ...(meta as any), faqs } },
+      data:  {
+        metadata: {
+          ...(meta as any),
+          faqs,
+          ...(style ? { faqStyle: style } : {}),
+          faqUpdatedAt: new Date().toISOString(),
+        },
+      },
     });
 
     return { index, item: faqs[index], state: { faqs, generated: meta.faqGenerated ?? false } };
@@ -406,7 +474,11 @@ export class KnowledgeService {
     return { success: true };
   }
 
-  async proposeFaqSetQuestions(scope: TenantScope, setId: string) {
+  async proposeFaqSetQuestions(
+    scope: TenantScope,
+    setId: string,
+    opts: { existing?: string[]; count?: number; style?: any } = {},
+  ) {
     const set     = await this.getFaqSet(scope, setId);
     const docIds  = (set.docIds ?? []) as string[];
     const docs    = await Promise.all(
@@ -426,6 +498,7 @@ export class KnowledgeService {
     await this.guardAiAccess(scope);
     const questions = await this.ai.proposeQuestions(
       validDocs.map((d) => ({ name: d.name, content: d.content })),
+      { count: opts.count, existing: opts.existing, style: opts.style ?? (set.style as any) },
     );
     await this.chargeAiCredit(scope);
     await this.prisma.knowledgeFaqSet.update({
@@ -435,9 +508,19 @@ export class KnowledgeService {
     return { questions, setId };
   }
 
-  async answerFaqSetQuestion(scope: TenantScope, setId: string, index: number) {
+  /** As with a document: the list on screen is the list, because a proposed row is
+   *  nowhere else yet. */
+  async answerFaqSetQuestion(
+    scope: TenantScope,
+    setId: string,
+    index: number,
+    incoming?: any[],
+    style?: any,
+  ) {
     const set  = await this.getFaqSet(scope, setId);
-    const faqs = (set.faqs ?? []) as any[];
+    const faqs = Array.isArray(incoming) && incoming.length > 0
+      ? incoming.map((f) => ({ ...f }))
+      : ((set.faqs ?? []) as any[]).map((f) => ({ ...f }));
 
     if (index < 0 || index >= faqs.length) {
       throw new BadRequestException('FAQ index out of range');
@@ -460,13 +543,16 @@ export class KnowledgeService {
     if (!combined) throw new BadRequestException('No content found in set documents');
 
     await this.guardAiAccess(scope);
-    const answer = await this.ai.answerQuestion(faq.question, combined);
+    const answer = await this.ai.answerQuestion(faq.question, combined, style ?? (set.style as any));
     await this.chargeAiCredit(scope);
     faqs[index]  = { ...faq, answer, source: docIds[0] ?? null };
 
     await this.prisma.knowledgeFaqSet.update({
       where: { id: setId },
-      data:  { faqs: faqs as any },
+      data:  {
+        faqs: faqs as any,
+        ...(style ? { style: { ...(set.style as any), ...style } } : {}),
+      },
     });
 
     return { index, item: faqs[index], set: { ...set, faqs } };

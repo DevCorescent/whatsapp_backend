@@ -4,6 +4,14 @@ import { Response } from 'express';
 import { PrismaService } from '@lib/prisma';
 import { TenantScope, LeadQualificationService } from '@lib/common';
 
+/** The answer-style panel on the FAQ screen, as the model is told about it. */
+export interface FaqAnswerStyle {
+  length?: 'brief' | 'standard' | 'detailed';
+  tone?: 'plain' | 'friendly' | 'formal';
+  audience?: string;
+  language?: string;
+}
+
 @Injectable()
 export class AiService {
   constructor(
@@ -482,23 +490,92 @@ export class AiService {
     }
   }
 
-  async answerQuestion(question: string, content: string): Promise<string> {
-    const sys = `You are a helpful assistant. Answer the question based ONLY on the provided content. Be concise.`;
+  /**
+   * How the author asked for answers to be written.
+   *
+   * The FAQ screen has always had a style panel — length, tone, who the reader is, which
+   * language — and the model was never told any of it. Every answer came back as two
+   * plain English sentences whatever the panel said.
+   */
+  private styleInstruction(style?: FaqAnswerStyle): string {
+    if (!style) return 'Be concise.';
+    const length = style.length === 'brief'
+      ? 'Answer in a single short sentence.'
+      : style.length === 'detailed'
+        ? 'Answer in a short paragraph, including the caveats that matter.'
+        : 'Answer in one or two sentences.';
+    const tone = style.tone === 'friendly'
+      ? 'Write warmly, as a helpful person would in a chat.'
+      : style.tone === 'formal'
+        ? 'Write formally.'
+        : 'Write plainly, with no filler.';
+    const audience = style.audience?.trim()
+      ? ` The reader is: ${style.audience.trim()}.`
+      : '';
+    const language = style.language?.trim()
+      ? ` Answer in ${style.language.trim()}, whatever language the document is in.`
+      : '';
+    return `${length} ${tone}${audience}${language}`;
+  }
+
+  async answerQuestion(question: string, content: string, style?: FaqAnswerStyle): Promise<string> {
+    const sys = `You are a helpful assistant. Answer the question based ONLY on the provided content. `
+      + this.styleInstruction(style);
     const prompt = `Content:\n${content.slice(0, 4000)}\n\nQuestion: ${question}`;
     const raw = await this.callAi(sys, prompt, { temperature: 0.2 });
     return raw ?? 'Unable to generate an answer.';
   }
 
-  async proposeQuestions(docs: { name: string; content: string }[]): Promise<string[]> {
-    const sys = `You are a knowledge base curator. Based on the provided documents, propose 5-10 questions that customers commonly ask. Return ONLY a JSON array of question strings: ["question 1", "question 2"]`;
-    const context = docs.map((d) => `${d.name}:\n${d.content.slice(0, 1500)}`).join('\n\n---\n\n');
+  /**
+   * Propose questions the documents can answer.
+   *
+   * `count` and `existing` are the whole point and were both thrown away: the screen asks
+   * for one more question and got five to ten, every one of them likely to repeat what
+   * was already on the list. Asking for "one more" and being handed the same five again
+   * is why that button looked broken.
+   */
+  async proposeQuestions(
+    docs: { name: string; content: string }[],
+    opts: { count?: number; existing?: string[]; style?: FaqAnswerStyle } = {},
+  ): Promise<string[]> {
+    const count = Math.min(10, Math.max(1, Math.trunc(opts.count ?? 5)));
+    const existing = (opts.existing ?? []).map((q) => q.trim()).filter(Boolean);
+
+    const sys = `You are a knowledge base curator. Based on the provided documents, propose exactly ${count} `
+      + `question${count === 1 ? '' : 's'} that customers commonly ask. `
+      + (existing.length
+        ? 'Do NOT repeat, rephrase or overlap with any question in ALREADY ASKED. Propose different ones. '
+        : '')
+      + (opts.style?.language?.trim() ? `Write the questions in ${opts.style.language.trim()}. ` : '')
+      + 'Return ONLY a JSON array of question strings: ["question 1", "question 2"]';
+
+    const context = docs.map((d) => `${d.name}:\n${d.content.slice(0, 1500)}`).join('\n\n---\n\n')
+      + (existing.length ? `\n\n---\n\nALREADY ASKED:\n${existing.map((q) => `- ${q}`).join('\n')}` : '');
+
     const raw = await this.callAi(sys, context, { temperature: 0.6 });
     if (!raw) return [];
+    let proposed: unknown;
     try {
       const match = raw.match(/\[[\s\S]*\]/);
-      return match ? JSON.parse(match[0]) : [];
+      proposed = match ? JSON.parse(match[0]) : [];
     } catch {
       return [];
     }
+    if (!Array.isArray(proposed)) return [];
+
+    // Told not to repeat and asked for a number; neither is guaranteed, so both are
+    // enforced here rather than hoped for.
+    const seen = new Set(existing.map((q) => q.toLowerCase()));
+    const out: string[] = [];
+    for (const item of proposed) {
+      const question = String(item ?? '').trim();
+      if (!question) continue;
+      const key = question.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(question);
+      if (out.length === count) break;
+    }
+    return out;
   }
 }

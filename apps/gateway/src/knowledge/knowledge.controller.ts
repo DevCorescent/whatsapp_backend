@@ -129,8 +129,12 @@ export class KnowledgeController {
   // Static sub-paths of faq-sets/:id BEFORE the param route
   @Post('faq-sets/:id/questions')
   @ApiOperation({ summary: 'Propose questions for a FAQ set using AI' })
-  proposeFaqSetQuestions(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
-    return this.svc.proposeFaqSetQuestions(scope, id);
+  proposeFaqSetQuestions(
+    @CurrentTenant() scope: TenantScope,
+    @Param('id') id: string,
+    @Body() body?: { existing?: string[]; count?: number; style?: any },
+  ) {
+    return this.svc.proposeFaqSetQuestions(scope, id, body ?? {});
   }
 
   @Post('faq-sets/:id/answer')
@@ -138,9 +142,9 @@ export class KnowledgeController {
   answerFaqSetQuestion(
     @CurrentTenant() scope: TenantScope,
     @Param('id') id: string,
-    @Body('index') index: number,
+    @Body() body: { index?: number; faqs?: any[]; style?: any },
   ) {
-    return this.svc.answerFaqSetQuestion(scope, id, index);
+    return this.svc.answerFaqSetQuestion(scope, id, Number(body?.index ?? 0), body?.faqs, body?.style);
   }
 
   @Get('faq-sets/:id')
@@ -311,9 +315,11 @@ export class KnowledgeController {
   generateFaqs(
     @CurrentTenant() scope: TenantScope,
     @Param('id') id: string,
-    @Body('force') force?: boolean,
+    @Body() body?: { force?: boolean; mode?: string; existing?: string[]; count?: number; style?: any },
   ) {
-    return this.svc.generateDocFaqs(scope, id, force);
+    // The screen sends mode, existing, count and style; this read `force` and dropped the
+    // rest, so every request behaved like a cold regenerate of the whole list.
+    return this.svc.generateDocFaqs(scope, id, body ?? {});
   }
 
   @Put(':id/faqs')
@@ -321,9 +327,9 @@ export class KnowledgeController {
   saveFaqState(
     @CurrentTenant() scope: TenantScope,
     @Param('id') id: string,
-    @Body('faqs') faqs: any[],
+    @Body() body: { faqs?: any[]; style?: any },
   ) {
-    return this.svc.saveFaqState(scope, id, faqs);
+    return this.svc.saveFaqState(scope, id, body?.faqs ?? [], body?.style);
   }
 
   @Post(':id/faqs/answer')
@@ -331,9 +337,9 @@ export class KnowledgeController {
   answerFaq(
     @CurrentTenant() scope: TenantScope,
     @Param('id') id: string,
-    @Body('index') index: number,
+    @Body() body: { index?: number; faqs?: any[]; style?: any },
   ) {
-    return this.svc.answerDocFaq(scope, id, index);
+    return this.svc.answerDocFaq(scope, id, Number(body?.index ?? 0), body?.faqs, body?.style);
   }
 
   @Post(':id/reindex')
