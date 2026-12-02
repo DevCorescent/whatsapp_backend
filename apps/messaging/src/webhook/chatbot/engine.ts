@@ -169,6 +169,36 @@ export function renderTemplate(template: string | undefined, vars: FlowVariables
   return template.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, name: string) => vars[name] ?? "");
 }
 
+/**
+ * What to say back when an answer is not the kind of answer that was asked for.
+ *
+ * Returns null when the reply is acceptable. Deliberately forgiving: a phone number
+ * typed with spaces, brackets or a +91 is a phone number, and bouncing it would be the
+ * rudest possible way to collect one.
+ */
+export function questionComplaint(expect: string | undefined, input: string): string | null {
+  const value = (input ?? "").trim();
+  if (!value) return "Sorry, I did not catch that. Could you type it again?";
+  switch (expect) {
+    case "email":
+      return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value)
+        ? null
+        : "That does not look like an email address. Could you check it and send it again?";
+    case "number":
+      return /^-?\d+(\.\d+)?$/.test(value.replace(/[,\s]/g, ""))
+        ? null
+        : "Please reply with a number only.";
+    case "phone": {
+      const digits = value.replace(/\D/g, "");
+      return digits.length >= 8 && digits.length <= 15
+        ? null
+        : "That does not look like a phone number. Could you send it again with the country code?";
+    }
+    default:
+      return null;
+  }
+}
+
 function findStart(doc: FlowDocument): FlowNode | undefined {
   return doc.nodes.find((n) => n.type === "start");
 }
@@ -236,7 +266,25 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
     currentId = resumed.nextId;
   } else if (opts.fromNodeId && start.type === "question" && opts.input !== undefined) {
     const q = start.data as QuestionNodeData;
-    if (q.variable) variables[q.variable] = opts.input;
+
+    // The question's "expect" setting was stored, shown in the builder and never read
+    // here, so a question asking for an email took "ok" and a question asking for a
+    // number took "next week". The answers are what the export is for, and an export full
+    // of non-answers is worth nothing — so a reply that is not what was asked for is
+    // refused and the question is put again, rather than filed and forgotten.
+    const complaint = questionComplaint(q.validation, opts.input);
+    if (complaint) {
+      actions.push({ type: "message", nodeId: start.id, text: complaint });
+      return {
+        actions, variables, menuChoice,
+        stoppedAtNodeId: start.id,
+        awaitingQuestionId: start.id,
+        status: "awaiting_input",
+        handoff: false,
+      };
+    }
+
+    if (q.variable) variables[q.variable] = opts.input.trim();
     currentId = nextNodeId(doc, start.id);
   } else if (start.type === "start") {
     currentId = nextNodeId(doc, start.id);
