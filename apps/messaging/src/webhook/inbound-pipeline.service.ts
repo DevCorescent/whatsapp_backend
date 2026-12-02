@@ -1044,9 +1044,11 @@ export class InboundPipelineService {
         const text = (doc.content ?? '').slice(0, 600);
         if (text) snippets.push(`[${doc.name}]\n${text}`);
         // Include FAQs from metadata
-        const meta = doc.metadata as { faqs?: { question: string; answer: string }[] } | null;
+        const meta = doc.metadata as { faqs?: { question: string; answer: string; off?: boolean }[] } | null;
         if (meta?.faqs?.length) {
-          const relevant = meta.faqs.filter(f =>
+          // A question switched off in the editor is kept for its author and never used
+          // with a customer — including as context the model answers from.
+          const relevant = meta.faqs.filter(f => !f.off).filter(f =>
             f.question.toLowerCase().includes(trimmed.toLowerCase().slice(0, 30)) ||
             trimmed.toLowerCase().includes(f.question.toLowerCase().slice(0, 30))
           ).slice(0, 3);
@@ -1191,8 +1193,8 @@ export class InboundPipelineService {
       });
       const faqs: { question: string; answer: string }[] = [];
       for (const doc of docs) {
-        const meta = doc.metadata as { faqs?: { question: string; answer: string }[] } | null;
-        if (meta?.faqs?.length) faqs.push(...meta.faqs);
+        const meta = doc.metadata as { faqs?: { question: string; answer: string; off?: boolean }[] } | null;
+        if (meta?.faqs?.length) faqs.push(...meta.faqs.filter((f) => !f.off));
       }
       return faqs.slice(0, 8); // max 8 to keep message readable
     } catch {

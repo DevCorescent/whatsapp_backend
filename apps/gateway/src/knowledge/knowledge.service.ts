@@ -920,7 +920,7 @@ export class KnowledgeService {
     }
 
     let title: string;
-    let faqs: Array<{ question: string; answer?: string | null }> = [];
+    let faqs: Array<{ question: string; answer?: string | null; off?: boolean }> = [];
 
     if (kind === 'document') {
       const doc = await this.prisma.knowledgeDoc.findFirst({
@@ -941,7 +941,9 @@ export class KnowledgeService {
       faqs = (set.faqs as any[]) ?? [];
     }
 
-    const answered = faqs.filter((f) => f.answer);
+    // Switched off means kept but never sent, so it is left out of the list a customer
+    // is shown just as surely as an unanswered one is.
+    const answered = faqs.filter((f) => f.answer && !f.off);
     if (answered.length === 0) {
       throw new BadRequestException('This list has no answered questions to send yet.');
     }
