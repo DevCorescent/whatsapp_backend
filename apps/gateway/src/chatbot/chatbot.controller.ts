@@ -75,6 +75,16 @@ export class ChatbotController {
     return this.knowledge.previewFlow(scope, id, body);
   }
 
+  @Post('flows/:id/test-request')
+  @ApiOperation({ summary: 'Run one API step now and return what it answered' })
+  testFlowRequest(
+    @CurrentTenant() scope: TenantScope,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.knowledge.testFlowRequest(scope, id, body ?? {});
+  }
+
   @Post('flows/:id/validate')
   validateFlow(
     @CurrentTenant() scope: TenantScope,

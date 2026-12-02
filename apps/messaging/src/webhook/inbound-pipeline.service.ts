@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
-  normalizePhone,
+  normalizePhone, assertOutboundUrl,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
 import { toFlowDocument } from './chatbot/types';
@@ -774,6 +774,10 @@ export class InboundPipelineService {
 
           const url = render(node.url).trim();
           if (!url) throw new Error('no URL is set on this step');
+          // The URL comes from whoever built the flow and the call is made by this server,
+          // so a flow could otherwise be pointed at the cloud metadata service or at this
+          // API on loopback.
+          assertOutboundUrl(url);
 
           const method = (node.method ?? 'GET').toUpperCase();
           const headers: Record<string, string> = {};

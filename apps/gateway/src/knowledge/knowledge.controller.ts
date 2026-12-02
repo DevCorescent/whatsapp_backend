@@ -263,6 +263,16 @@ export class KnowledgeController {
     return this.svc.previewFlow(scope, id, body);
   }
 
+  @Post('flows/:id/test-request')
+  @ApiOperation({ summary: 'Run one API step now and return what it answered' })
+  testFlowRequest(
+    @CurrentTenant() scope: TenantScope,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.svc.testFlowRequest(scope, id, body ?? {});
+  }
+
   @Post('flows/:id/validate')
   @ApiOperation({ summary: 'Validate a flow structure' })
   validateFlow(

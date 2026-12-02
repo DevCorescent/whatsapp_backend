@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '@lib/prisma';
 import {
   TenantScope, MessageEventsService, docTypeOf, extractFileText, extractUrlText,
-  validateFlowDocument,
+  validateFlowDocument, assertOutboundUrl,
 } from '@lib/common';
 import { AiService } from '../ai/ai.service';
 
@@ -18,6 +18,24 @@ const FLOW_TRIGGER_TYPES = [
   'LEAD_CLOSED',
   'WEBHOOK',
 ] as const;
+
+/**
+ * Every leaf of a JSON response as a dot path, so each can be offered as a thing to pick.
+ *
+ * Arrays are indexed rather than skipped — `data.0.id` is a real answer to "which field
+ * holds the reference" when an API returns a list of one.
+ */
+function flattenJson(value: unknown, prefix = '', out: { path: string; value: string }[] = []) {
+  if (out.length >= 60) return out;
+  if (value === null || typeof value !== 'object') {
+    if (prefix) out.push({ path: prefix, value: String(value).slice(0, 120) });
+    return out;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    flattenJson(v, prefix ? `${prefix}.${k}` : k, out);
+  }
+  return out;
+}
 
 @Injectable()
 export class KnowledgeService {
@@ -771,6 +789,81 @@ export class KnowledgeService {
       where: { id },
       data:  { isActive: false },
     });
+  }
+
+  /**
+   * Run one API step now and hand back what came out of it.
+   *
+   * Without this the only way to learn the shape of a response was to publish the flow,
+   * message the bot, and read the database — so the field to take out of the answer was
+   * typed from memory, and `token` was a guess that happened to be right once.
+   *
+   * The call is made here rather than in the browser because a customer's API will not
+   * have CORS headers for us, and because the same host rules have to apply as when the
+   * flow runs for real.
+   */
+  async testFlowRequest(
+    scope: TenantScope,
+    flowId: string,
+    body: {
+      url?: string; method?: string; headers?: { key?: string; value?: string }[];
+      body?: string; timeout?: number; variables?: Record<string, string>;
+    },
+  ) {
+    await this.getFlow(scope, flowId);
+
+    const vars = body.variables ?? {};
+    const render = (t?: string) =>
+      (t ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, k) => vars[k] ?? '');
+
+    const url = render(body.url).trim();
+    if (!url) throw new BadRequestException('Put a URL on the step first.');
+    assertOutboundUrl(url);
+
+    const method = (body.method ?? 'GET').toUpperCase();
+    const headers: Record<string, string> = {};
+    for (const h of body.headers ?? []) {
+      const key = h?.key?.trim();
+      if (key) headers[key] = render(h.value);
+    }
+    const payload = render(body.body).trim();
+    const sendsBody = method !== 'GET' && method !== 'HEAD' && payload.length > 0;
+    if (sendsBody && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const started = Date.now();
+    try {
+      const res = await fetch(url, {
+        method, headers,
+        ...(sendsBody ? { body: payload } : {}),
+        signal: AbortSignal.timeout(Math.min(30, Math.max(1, body.timeout ?? 15)) * 1000),
+      });
+      const text = await res.text();
+      let json: unknown = null;
+      try { json = JSON.parse(text); } catch { json = null; }
+
+      return {
+        ok: res.ok,
+        status: res.status,
+        ms: Date.now() - started,
+        body: text.slice(0, 4000),
+        // Flattened so the builder can offer each one as something to click, which is the
+        // whole point: picking a field beats typing a path into a box.
+        fields: json ? flattenJson(json) : [],
+        sent: { url, method, headers, body: sendsBody ? payload : null },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        ms: Date.now() - started,
+        error: (err as Error).message,
+        body: '',
+        fields: [],
+        sent: { url, method, headers, body: sendsBody ? payload : null },
+      };
+    }
   }
 
   async previewFlow(
