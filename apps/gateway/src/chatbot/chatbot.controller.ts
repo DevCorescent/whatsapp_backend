@@ -75,6 +75,16 @@ export class ChatbotController {
     return this.knowledge.previewFlow(scope, id, body);
   }
 
+  @Get('flows/:id/runs')
+  @ApiOperation({ summary: 'The last few times this flow ran, and what each did' })
+  flowRuns(
+    @CurrentTenant() scope: TenantScope,
+    @Param('id') id: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.knowledge.flowRuns(scope, id, limit ? Number(limit) : undefined);
+  }
+
   @Post('flows/:id/test-request')
   @ApiOperation({ summary: 'Run one API step now and return what it answered' })
   testFlowRequest(

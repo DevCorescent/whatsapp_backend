@@ -866,6 +866,46 @@ export class KnowledgeService {
     }
   }
 
+  /**
+   * The last few times this flow actually ran, and what each one did.
+   *
+   * The runs have been recorded for a while and nothing could read them back except a CSV
+   * export — so "did the customer's answer reach the step that needed it" could only be
+   * answered by querying the database. This is the same question the builder is asked
+   * every time something does not work, and it should be answerable on the screen the
+   * flow was built on.
+   */
+  async flowRuns(scope: TenantScope, flowId: string, limit = 20) {
+    await this.getFlow(scope, flowId);
+    const runs = await this.prisma.flowRun.findMany({
+      where:   { flowId, tenantId: scope.tenantId, businessId: scope.businessId },
+      orderBy: { startedAt: 'desc' },
+      take:    Math.min(50, Math.max(1, limit)),
+      select: {
+        id: true, status: true, path: true, variables: true,
+        lastNodeId: true, lastNodeLabel: true, startedAt: true, endedAt: true,
+        contact: { select: { name: true, phone: true } },
+      },
+    });
+
+    return runs.map((r) => ({
+      id:        r.id,
+      status:    r.status,
+      startedAt: r.startedAt,
+      endedAt:   r.endedAt,
+      contact:   r.contact ? { name: r.contact.name, phone: r.contact.phone } : null,
+      lastNodeId:    r.lastNodeId,
+      lastNodeLabel: r.lastNodeLabel,
+      // The ids the run touched, so the canvas can show the path it took.
+      steps:     Array.isArray(r.path) ? (r.path as any[]) : [],
+      // Variables minus the engine's own bookkeeping, which is not anybody's data.
+      variables: Object.fromEntries(
+        Object.entries((r.variables ?? {}) as Record<string, unknown>)
+          .filter(([k]) => !k.startsWith('__')),
+      ),
+    }));
+  }
+
   async previewFlow(
     scope: TenantScope,
     id: string,
