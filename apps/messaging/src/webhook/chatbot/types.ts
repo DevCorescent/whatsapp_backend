@@ -194,8 +194,16 @@ export interface ApiNodeData {
   body?: string;
   /** Request timeout in seconds. */
   timeout?: number;
-  /** Variable the JSON response is stored under. */
+  /** Variable the response is stored under. */
   saveAs?: string;
+  /**
+   * Which field of a JSON response to keep, as a dot path — `token`, or `data.token`.
+   *
+   * Without it the whole body is stored, which is almost never what a later message
+   * wants: putting {{token}} in a reply and getting back the entire JSON object is the
+   * difference between a working flow and an unreadable one.
+   */
+  pick?: string;
 }
 
 export interface DelayNodeData {

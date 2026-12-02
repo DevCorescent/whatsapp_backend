@@ -759,6 +759,70 @@ export class InboundPipelineService {
       replyId:   inboundReplyId,
       variables: vars,
       executors: {
+        /**
+         * The API Call step, which until now called nothing.
+         *
+         * The node has had a method, a URL, headers, a body and a variable to save the
+         * answer under since it was written, and the engine asked for an executor that was
+         * never supplied — so the step rendered on the canvas, validated, published, and
+         * did absolutely nothing at runtime. A flow built around it looked correct and
+         * silently skipped its one integration.
+         */
+        callApi: async (node, nodeVars) => {
+          const render = (t?: string) =>
+            (t ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, k) => nodeVars[k] ?? '');
+
+          const url = render(node.url).trim();
+          if (!url) throw new Error('no URL is set on this step');
+
+          const method = (node.method ?? 'GET').toUpperCase();
+          const headers: Record<string, string> = {};
+          for (const h of node.headers ?? []) {
+            const key = h?.key?.trim();
+            if (key) headers[key] = render(h.value);
+          }
+
+          const body = render(node.body).trim();
+          const sendsBody = method !== 'GET' && method !== 'HEAD' && body.length > 0;
+          if (sendsBody && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+            headers['Content-Type'] = 'application/json';
+          }
+
+          // A step that hangs holds up the whole conversation, so it is given a clock.
+          const seconds = Math.min(30, Math.max(1, node.timeout ?? 15));
+          const abort = AbortSignal.timeout(seconds * 1000);
+
+          const res = await fetch(url, {
+            method,
+            headers,
+            ...(sendsBody ? { body } : {}),
+            signal: abort,
+          });
+          const text = await res.text();
+          if (!res.ok) {
+            throw new Error(`${res.status} from ${new URL(url).host}: ${text.slice(0, 120)}`);
+          }
+
+          // `pick` names the one field a later message actually wants. Without it the
+          // whole body is stored, which is right for a small plain-text answer and
+          // unreadable for anything else.
+          if (!node.pick?.trim()) return text.trim().slice(0, 2000);
+
+          let parsed: unknown;
+          try { parsed = JSON.parse(text); }
+          catch { throw new Error('the response was not JSON, so there is no field to take'); }
+
+          let value: unknown = parsed;
+          for (const part of node.pick.trim().split('.')) {
+            if (value === null || typeof value !== 'object') { value = undefined; break; }
+            value = (value as Record<string, unknown>)[part];
+          }
+          if (value === undefined || value === null) {
+            throw new Error(`the response has no "${node.pick.trim()}" in it`);
+          }
+          return typeof value === 'string' ? value : JSON.stringify(value);
+        },
+
         callAi: async (node, nodeVars) => {
           const prompt = node.prompt ?? 'Answer the customer message helpfully.';
           return this.callAi(prompt, nodeVars, node.model, node.temperature);

@@ -300,15 +300,28 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
       }
       case "api": {
         const d = node.data as ApiNodeData;
-        actions.push({ type: "api", nodeId: node.id, api: { method: d.method, url: renderTemplate(d.url, variables), saveAs: d.saveAs } });
+        // The flow carries on either way — a customer must not be stranded because
+        // somebody else's server is down — but what happened is recorded against the step
+        // rather than thrown away, which is how an API step that never ran at all went
+        // unnoticed for so long.
+        let summary = "No caller is wired up here";
         if (opts.executors?.callApi) {
           try {
             const result = await opts.executors.callApi(d, variables);
             if (d.saveAs) variables[d.saveAs] = result;
-          } catch {
-            // Non-fatal: continue the flow even if the call fails.
+            summary = d.saveAs
+              ? `Called ${d.method ?? "GET"} and saved {{${d.saveAs}}}`
+              : `Called ${d.method ?? "GET"}`;
+          } catch (err) {
+            summary = `Call failed: ${(err as Error).message}`;
           }
         }
+        actions.push({
+          type: "api",
+          nodeId: node.id,
+          api: { method: d.method, url: renderTemplate(d.url, variables), saveAs: d.saveAs },
+          effect: { summary },
+        });
         currentId = nextNodeId(doc, node.id);
         break;
       }
