@@ -386,6 +386,17 @@ export const NODE_KINDS: NodeKindMeta[] = [
   { kind: "delay", label: "Delay", hint: "Wait before continuing", accent: "bg-orange-50 text-orange-700", chip: "bg-orange-100 text-orange-700", creatable: true, hasInput: true, hasOutput: true },
   { kind: "set_variable", label: "Set Variable", hint: "Assign a value to a variable", accent: "bg-teal-50 text-teal-700", chip: "bg-teal-100 text-teal-700", creatable: true, hasInput: true, hasOutput: true },
   { kind: "handoff", label: "Handoff", hint: "Assign to a human agent", accent: "bg-rose-50 text-rose-700", chip: "bg-rose-100 text-rose-700", creatable: true, hasInput: true, hasOutput: true },
+  // These five were missing, and the omission was not cosmetic: toFlowDocument drops any
+  // node whose type is not a key of NODE_META, and then drops the edges either side of it.
+  // So a published flow containing Create a lead, Score the lead, Tag contact, Move lead
+  // stage or Notify the team had that step — and the path through it — silently removed
+  // at runtime. The flow ran up to the step, found nowhere to go, and finished early with
+  // no lead, no tag and no message, reporting itself COMPLETED.
+  { kind: "create_lead", label: "Create a lead", hint: "Open a new enquiry for this customer", accent: "bg-lime-50 text-lime-700", chip: "bg-lime-100 text-lime-700", creatable: true, hasInput: true, hasOutput: true },
+  { kind: "qualify_lead", label: "Score the lead", hint: "Grade the conversation and store the result", accent: "bg-lime-50 text-lime-700", chip: "bg-lime-100 text-lime-700", creatable: true, hasInput: true, hasOutput: true },
+  { kind: "tag", label: "Tag contact", hint: "Add or remove tags", accent: "bg-pink-50 text-pink-700", chip: "bg-pink-100 text-pink-700", creatable: true, hasInput: true, hasOutput: true },
+  { kind: "lead_stage", label: "Move lead stage", hint: "Advance the lead in the pipeline", accent: "bg-purple-50 text-purple-700", chip: "bg-purple-100 text-purple-700", creatable: true, hasInput: true, hasOutput: true },
+  { kind: "notify", label: "Notify the team", hint: "Tell a colleague this needs attention", accent: "bg-yellow-50 text-yellow-800", chip: "bg-yellow-100 text-yellow-800", creatable: true, hasInput: true, hasOutput: true },
   { kind: "ai", label: "AI Response", hint: "Generate a reply with AI", accent: "bg-indigo-50 text-indigo-700", chip: "bg-indigo-100 text-indigo-700", creatable: true, hasInput: true, hasOutput: true },
   { kind: "end", label: "End", hint: "Terminates the flow", accent: "bg-slate-100 text-slate-600", chip: "bg-slate-200 text-slate-600", creatable: true, hasInput: true, hasOutput: false },
 ];
