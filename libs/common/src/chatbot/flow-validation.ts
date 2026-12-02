@@ -181,6 +181,11 @@ export function validateFlowDocument(rawNodes: unknown, rawEdges: unknown): Flow
       if (options.length === 0) {
         add('menu_no_options', 'error', `Menu "${labelOf(node)}" has no options.`, node.id);
       }
+      if (!(d.saveAs as string)?.trim()) {
+        // A warning, not an error: a menu that only branches is a legitimate menu. But
+        // the answer is thrown away, and that is worth saying on the card.
+        add('menu_no_name', 'warning', `Menu "${labelOf(node)}" does not save what the customer picked, so the answer is used once and thrown away.`, node.id);
+      }
       if (!(d.prompt as string)?.trim()) {
         add('menu_no_prompt', 'warning', `Menu "${labelOf(node)}" has no prompt, so customers will not know what they are picking.`, node.id);
       }
