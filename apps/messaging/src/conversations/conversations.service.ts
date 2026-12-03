@@ -183,7 +183,22 @@ export class ConversationsService {
     const conv = await this.prisma.conversation.findFirst({
       where: { id, tenantId: scope.tenantId, businessId: scope.businessId },
       include: {
-        contact:    true,
+        contact: {
+          // The right-hand panel shows this contact's enquiry, and was never sent one —
+          // so a chat that had opened a lead minutes earlier still read "No lead linked
+          // to this contact yet". Newest first, because that is the one being worked.
+          include: {
+            leads: {
+              orderBy: { createdAt: 'desc' },
+              take: 3,
+              select: {
+                id: true, title: true, score: true, scoreLabel: true,
+                value: true, currency: true,
+                stage: { select: { id: true, name: true, color: true } },
+              },
+            },
+          },
+        },
         assignedTo: { select: { id: true, name: true, email: true } },
       },
     });

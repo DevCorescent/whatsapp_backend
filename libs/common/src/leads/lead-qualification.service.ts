@@ -89,6 +89,31 @@ export class LeadQualificationService {
     return this.prisma.leadQualificationConfig.findUnique({ where: { businessId } });
   }
 
+  /**
+   * What a workspace scores with before anybody has configured it.
+   *
+   * The same values the column defaults carry, so saving the settings screen for the
+   * first time changes nothing about how a conversation is judged — it only switches the
+   * automatic runs on.
+   */
+  private defaultConfig(tenantId: string, businessId: string) {
+    return {
+      id: '', tenantId, businessId,
+      enabled: false,
+      trigger: 'AFTER_MESSAGES',
+      afterMessages: 6,
+      requalify: true,
+      requalifyAfterHours: 24,
+      keywords: [] as string[],
+      minScore: 0,
+      autoCreate: true,
+      autoAssign: true,
+      instructions: null,
+      weights: null,
+      model: null,
+    } as any;
+  }
+
   /** Weights normalised to sum to 100, so a score is always out of 100. */
   weightsFor(raw: unknown): Record<Criterion, number> {
     const given = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<Criterion, unknown>>;
@@ -168,8 +193,15 @@ export class LeadQualificationService {
     });
     if (!conversation) return { status: 'skipped', reason: 'That conversation no longer exists.' };
 
-    const config = await this.configFor(conversation.businessId);
-    if (!config) return { status: 'no_config', reason: 'Lead qualification has not been set up for this workspace.' };
+    // A workspace only has a config row once somebody has opened the lead-qualification
+    // settings and saved them. Requiring one to score a conversation meant the panel's
+    // "Qualify Lead (AI)" button — which somebody pressed deliberately — refused every
+    // time with "has not been set up", on an account where nothing was wrong.
+    //
+    // Automatic scoring still needs the row, because `enabled` is off until somebody
+    // turns it on. Pressing the button is the asking.
+    const config = (await this.configFor(conversation.businessId))
+      ?? this.defaultConfig(conversation.tenantId, conversation.businessId);
     if (!config.enabled && !opts.force) return { status: 'no_config', reason: 'Lead qualification is switched off.' };
     if (!this.llm.isConfigured()) return { status: 'no_model', reason: 'No AI provider is configured.' };
 

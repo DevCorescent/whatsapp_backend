@@ -206,13 +206,26 @@ export class AiService {
     return messages.reverse();
   }
 
+  /**
+   * The conversation, as the model reads it.
+   *
+   * This took `m.body ?? m.text`. Neither is a column on Message — the text lives in
+   * `content` — so every message came through empty and the model was handed a list of
+   * blank turns. Summarize answered "No conversation to summarize" and Check Sentiment
+   * answered "no input provided", on threads with twenty messages in them.
+   */
   private buildChatHistory(messages: any[]): { role: string; content: string }[] {
     return messages
-      .filter((m) => m.type !== 'NOTE')
+      // An internal note is written for colleagues, not to the customer, and reading it
+      // back as part of the conversation would have the model answer the note.
+      .filter((m) => !m.isNote && m.type !== 'NOTE')
       .map((m) => ({
-        role:    m.direction === 'INBOUND' ? 'user' : 'assistant',
-        content: m.body ?? m.text ?? '',
-      }));
+        role: m.direction === 'INBOUND' ? 'user' : 'assistant',
+        // An image or a document is part of the conversation even with no caption, and
+        // saying so beats a blank line the model has to guess at.
+        content: (m.content ?? '').trim() || `[${String(m.type ?? 'message').toLowerCase()}]`,
+      }))
+      .filter((m) => m.content);
   }
 
   // ── Qualify ─────────────────────────────────────────────────────────────────
