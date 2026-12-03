@@ -87,7 +87,12 @@ export class ConversationsService {
         where, skip, take: limit,
         orderBy: { lastMessageAt: 'desc' },
         include: {
-          contact:    { select: { id: true, name: true, phone: true, avatarUrl: true } },
+          contact: {
+            select: {
+              id: true, name: true, phone: true, avatarUrl: true,
+            tags: { select: { tag: { select: { id: true, name: true, color: true } } } },
+            },
+          },
           assignedTo: { select: { id: true, name: true, email: true } },
           // Which number the thread is on, so the list can label it when there is
           // more than one and a reply's origin is not obvious.
@@ -188,6 +193,11 @@ export class ConversationsService {
           // so a chat that had opened a lead minutes earlier still read "No lead linked
           // to this contact yet". Newest first, because that is the one being worked.
           include: {
+            // Without these the panel's Labels section had nothing to read, so it always
+            // said "No labels yet" — and worse, the picker builds the new set from what
+            // it believes is already on the contact, so ticking a second label sent only
+            // that one and silently removed the first.
+            tags: { select: { tag: { select: { id: true, name: true, color: true } } } },
             leads: {
               orderBy: { createdAt: 'desc' },
               take: 3,
