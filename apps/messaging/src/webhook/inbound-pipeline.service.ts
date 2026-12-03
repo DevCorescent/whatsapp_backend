@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
-  normalizePhone, assertOutboundUrl,
+  normalizePhone, assertOutboundUrl, flattenJson, variableNameFor,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
 import { toFlowDocument } from './chatbot/types';
@@ -509,6 +509,18 @@ export class InboundPipelineService {
     return { triggered: true, flowId: flow.id, conversationId: conversation.id };
   }
 
+  /** One dot path out of a JSON body, as a string. Undefined when it is not there. */
+  private readPathFrom(text: string, path: string): string | undefined {
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { return undefined; }
+    for (const part of path.split('.')) {
+      if (value === null || typeof value !== 'object') return undefined;
+      value = (value as Record<string, unknown>)[part];
+    }
+    if (value === undefined || value === null) return undefined;
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  }
+
   /** The Start step's own settings, read off the saved canvas. */
   private startSettings(nodes: unknown): {
     rerun?: string; rerunAfterMinutes?: number; resumeWithinMinutes?: number;
@@ -807,24 +819,40 @@ export class InboundPipelineService {
             throw new Error(`${res.status} from ${new URL(url).host}: ${text.slice(0, 120)}`);
           }
 
-          // `pick` names the one field a later message actually wants. Without it the
-          // whole body is stored, which is right for a small plain-text answer and
-          // unreadable for anything else.
-          if (!node.pick?.trim()) return text.trim().slice(0, 2000);
+          // How much of the answer to keep. Default is all of it, under the API's own
+          // key names — a response of {"token":"CB-1","status":"queued"} gives the steps
+          // below {{token}} and {{status}} with nobody having named either by hand.
+          const mode = node.capture ?? (node.pick?.trim() ? 'one' : 'all');
+
+          if (mode === 'one') {
+            const path = node.pick?.trim();
+            if (!path) return text.trim().slice(0, 2000);
+            const value = this.readPathFrom(text, path);
+            if (value === undefined) throw new Error(`the response has no "${path}" in it`);
+            return value;
+          }
 
           let parsed: unknown;
           try { parsed = JSON.parse(text); }
-          catch { throw new Error('the response was not JSON, so there is no field to take'); }
+          catch {
+            // A plain-text answer has no fields to spread, so it is kept whole under the
+            // step's own name rather than thrown away.
+            if (node.saveAs?.trim()) return text.trim().slice(0, 2000);
+            throw new Error('the response was not JSON, so there are no fields to keep');
+          }
 
-          let value: unknown = parsed;
-          for (const part of node.pick.trim().split('.')) {
-            if (value === null || typeof value !== 'object') { value = undefined; break; }
-            value = (value as Record<string, unknown>)[part];
+          const leaves = flattenJson(parsed);
+          const wanted = mode === 'some'
+            ? new Set((node.fields ?? []).map((f) => f.trim()).filter(Boolean))
+            : null;
+
+          const out: Record<string, string> = {};
+          for (const leaf of leaves) {
+            if (wanted && !wanted.has(leaf.path)) continue;
+            const name = variableNameFor(leaf.path, node.saveAs);
+            if (name) out[name] = leaf.value.slice(0, 2000);
           }
-          if (value === undefined || value === null) {
-            throw new Error(`the response has no "${node.pick.trim()}" in it`);
-          }
-          return typeof value === 'string' ? value : JSON.stringify(value);
+          return out;
         },
 
         callAi: async (node, nodeVars) => {

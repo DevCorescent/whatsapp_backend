@@ -59,7 +59,14 @@ export const MENU_NO_MATCH_HANDLE = "no_match";
 
 export interface EngineExecutors {
   /** Perform an API-call node. Returns the value stored under its `saveAs`. */
-  callApi?: (node: ApiNodeData, vars: FlowVariables) => Promise<string>;
+  /**
+   * Perform an API-call node.
+   *
+   * Returns a single value to store under the node's `saveAs`, or a bag of named values
+   * to merge — which is what keeping a whole response means: the API's own keys become
+   * the variables, rather than one chosen field under a name somebody made up.
+   */
+  callApi?: (node: ApiNodeData, vars: FlowVariables) => Promise<string | Record<string, string>>;
   /** Generate an AI reply for an AI node. Returns the reply text. */
   callAi?: (node: AiPrompt, vars: FlowVariables) => Promise<string>;
   /** Open a new enquiry for this contact. Returns what was done, for the run log. */
@@ -356,10 +363,18 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
         if (opts.executors?.callApi) {
           try {
             const result = await opts.executors.callApi(d, variables);
-            if (d.saveAs) variables[d.saveAs] = result;
-            summary = d.saveAs
-              ? `Called ${d.method ?? "GET"} and saved {{${d.saveAs}}}`
-              : `Called ${d.method ?? "GET"}`;
+            if (typeof result === "string") {
+              if (d.saveAs) variables[d.saveAs] = result;
+              summary = d.saveAs
+                ? `Called ${d.method ?? "GET"} and saved {{${d.saveAs}}}`
+                : `Called ${d.method ?? "GET"}`;
+            } else {
+              const names = Object.keys(result);
+              Object.assign(variables, result);
+              summary = names.length
+                ? `Called ${d.method ?? "GET"} and saved ${names.length} field${names.length === 1 ? "" : "s"}: ${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}`
+                : `Called ${d.method ?? "GET"}, which answered with nothing to keep`;
+            }
           } catch (err) {
             summary = `Call failed: ${(err as Error).message}`;
           }

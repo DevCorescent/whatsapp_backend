@@ -194,16 +194,32 @@ export interface ApiNodeData {
   body?: string;
   /** Request timeout in seconds. */
   timeout?: number;
-  /** Variable the response is stored under. */
-  saveAs?: string;
   /**
-   * Which field of a JSON response to keep, as a dot path — `token`, or `data.token`.
+   * How much of the answer to keep.
    *
-   * Without it the whole body is stored, which is almost never what a later message
-   * wants: putting {{token}} in a reply and getting back the entire JSON object is the
-   * difference between a working flow and an unreadable one.
+   * "all" is the default and what anyone integrating actually wants: every field of the
+   * response becomes a variable under the API's own key, so a response of
+   * `{"token":"CB-1","status":"queued"}` gives a later step {{token}} and {{status}}
+   * with nobody having invented a second name for either. "some" keeps the chosen ones,
+   * "one" keeps a single value under `saveAs` — which is all this step could do before,
+   * and is still right for an API that answers with a bare string.
    */
+  capture?: 'all' | 'some' | 'one';
+  /** The paths kept when `capture` is "some". Dot paths, as flattenJson produces them. */
+  fields?: string[];
+  /**
+   * Optional prefix for the names, for a flow with two API steps that both return `id`.
+   * Empty means the API's own key is used as it comes.
+   */
+  saveAs?: string;
+  /** The single path kept when `capture` is "one". */
   pick?: string;
+  /**
+   * What the last test call answered with, remembered so the builder can list the
+   * variables this step produces without calling the API again every time the panel
+   * opens — and so the steps below it can offer them.
+   */
+  responseFields?: string[];
 }
 
 export interface DelayNodeData {
