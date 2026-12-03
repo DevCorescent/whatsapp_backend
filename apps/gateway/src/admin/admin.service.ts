@@ -1331,6 +1331,19 @@ export class AdminService {
       },
     });
 
+    // The plan this account is on, not the admin's own. Without it the menu was drawn
+    // from the Super Admin's plan while the API answered for the client's — so a client
+    // whose plan has no calling still showed Calls in the sidebar, and clicking it gave
+    // "WhatsApp calling is not included in your plan" in their own account.
+    const subscription = await this.prisma.subscription.findUnique({
+      where:   { tenantId: tenant.id },
+      include: { plan: { select: {
+        displayName: true, aiEnabled: true, ragEnabled: true, whiteLabel: true,
+        advancedAi: true, allowExport: true, callingEnabled: true, walletEnabled: true,
+      } } },
+    });
+    const plan = subscription?.plan ?? null;
+
     return {
       success: true,
       data: {
@@ -1340,6 +1353,16 @@ export class AdminService {
         accountType:    tenant.accountType,
         resellerType:   tenant.resellerType,
         parentTenantId: tenant.parentId,
+        planName:       plan?.displayName ?? null,
+        features: plan ? {
+          aiEnabled:      plan.aiEnabled,
+          ragEnabled:     plan.ragEnabled,
+          whiteLabel:     plan.whiteLabel,
+          advancedAi:     plan.advancedAi,
+          allowExport:    plan.allowExport,
+          callingEnabled: plan.callingEnabled,
+          walletEnabled:  plan.walletEnabled,
+        } : null,
         user,
         redirect:       tenant.accountType === 'RESELLER' ? '/reseller' : '/inbox',
       },

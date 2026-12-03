@@ -36,12 +36,9 @@ export class TemplatesController {
     });
   }
 
-  @Get(':id')
-  @ApiOperation({ summary: 'Get a template by ID' })
-  findOne(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
-    return this.svc.findOne(scope, id);
-  }
-
+  // Before ':id'. Nest matches in declaration order, so with the param route first a
+  // request for /templates/library was read as the template whose id is "library" and
+  // answered 404 — the whole template library screen, empty for that reason alone.
   @Get('library')
   @ApiOperation({ summary: 'Ready-made templates to copy into this account' })
   listLibrary(
@@ -49,6 +46,12 @@ export class TemplatesController {
     @Query('search')   search?: string,
   ) {
     return this.svc.listLibrary({ industry, search });
+  }
+
+  @Get(':id')
+  @ApiOperation({ summary: 'Get a template by ID' })
+  findOne(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
+    return this.svc.findOne(scope, id);
   }
 
   @Post('library/:id/copy')
