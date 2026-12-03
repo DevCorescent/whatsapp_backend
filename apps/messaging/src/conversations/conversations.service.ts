@@ -7,7 +7,7 @@ import {
   HandoverService, LeadQualificationService,
   parseSendError, classifySendError, describeSendError, isKnownSendError,
   normalizePhone, toSpec, buildSendComponents, missingSendValues, describeMissing,
-  dynamicUrlButtonIndexes, TEAM_ADMIN_ROLES, type TemplateSpec,
+  dynamicUrlButtonIndexes, TEAM_ADMIN_ROLES, aiAnswersByDefault, type TemplateSpec,
 } from '@lib/common';
 
 /**
@@ -334,6 +334,9 @@ export class ConversationsService {
         businessId: scope.businessId,
         contactId:  contact.id,
         whatsappIntegrationId: integration.id,
+        // The column defaults to false, so a chat opened here was off even where the
+        // workspace has the assistant answering everything else.
+        isAiActive: await aiAnswersByDefault(this.prisma, scope.tenantId, scope.businessId),
         status:     'OPEN',
         channel:    'WHATSAPP',
       },

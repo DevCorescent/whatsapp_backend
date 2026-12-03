@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
-  normalizePhone, assertOutboundUrl, flattenJson, variableNameFor,
+  normalizePhone, assertOutboundUrl, flattenJson, variableNameFor, aiAnswersByDefault,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
 import { toFlowDocument } from './chatbot/types';
@@ -471,7 +471,7 @@ export class InboundPipelineService {
           tenantId: flow.tenantId,
           businessId: flow.businessId,
           contactId: contact.id,
-          isAiActive: false,
+          isAiActive: await aiAnswersByDefault(this.prisma, flow.tenantId, flow.businessId),
           status: 'OPEN',
         },
       });

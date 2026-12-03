@@ -6,7 +6,7 @@ import type { Queue } from 'bull';
 import { PrismaService } from '@lib/prisma';
 import {
   WebhookDispatchService, MessageEventsService, StorageService, NotificationsService, AGENT_ROLES, decryptSecret,
-  SuppressionService, RedisService,
+  SuppressionService, RedisService, aiAnswersByDefault,
 } from '@lib/common';
 import { QUEUE_MEDIA_FETCH } from '@lib/queue';
 import { StatusBufferService } from './status-buffer.service';
@@ -342,7 +342,10 @@ export class WebhookService {
           businessId:            identity.businessId,
           contactId:             contact.id,
           whatsappIntegrationId: identity.whatsappIntegrationId,
-          isAiActive:            false,
+          // Was hard-coded false, which switched the assistant off for every customer who
+          // ever wrote in — so a workspace with AI auto-reply on answered nobody until an
+          // agent opened the chat and turned it back on by hand.
+          isAiActive:            await aiAnswersByDefault(this.prisma, identity.tenantId, identity.businessId),
           status:                'OPEN',
         },
       });
