@@ -142,7 +142,9 @@ export function validateFlowDocument(rawNodes: unknown, rawEdges: unknown): Flow
       add('empty_message', 'error', `Message "${labelOf(node)}" has no text or media.`, node.id);
     }
     if (node.type === 'question' && !(d.variable as string)?.trim()) {
-      add('question_no_variable', 'error', `Question "${labelOf(node)}" must store its answer in a variable.`, node.id);
+      // A warning, not a blocker — see the note in lib/chatbot/validation.ts. Publishing
+      // was refused outright for a question whose answer nobody wanted to keep.
+      add('question_no_variable', 'warning', `Question "${labelOf(node)}" does not save the answer, so it is used once and then forgotten.`, node.id);
     }
     if (node.type === 'set_variable' && !(d.variable as string)?.trim()) {
       add('set_variable_incomplete', 'error', `Set Variable "${labelOf(node)}" needs a variable name.`, node.id);
