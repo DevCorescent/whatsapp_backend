@@ -13,6 +13,7 @@ import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
   normalizePhone, assertOutboundUrl, flattenJson, variableNameFor, aiAnswersByDefault,
+  relevantPassages, faqScore, keywordsOf,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
 import { toFlowDocument } from './chatbot/types';
@@ -1104,6 +1105,7 @@ export class InboundPipelineService {
     try {
       const trimmed = query.trim();
       const isShortQuery = trimmed.split(/\s+/).length <= 3;
+      const keywords = keywordsOf(trimmed);
 
       // A document with no text cannot answer anything, and taking only three means an
       // empty one keeps a real one out. Older uploads were stored with `content = NULL`
@@ -1114,46 +1116,66 @@ export class InboundPipelineService {
       // For short/greeting messages ("Hi", "Hello", "test") there's nothing to ILIKE-match,
       // so we load all indexed docs to give the AI business context regardless.
       // For longer messages we try a content match first, then fall back to all docs.
-      let docs = await this.prisma.knowledgeDoc.findMany({
-        where: isShortQuery
-          ? readable
-          : { ...readable, content: { not: null, contains: trimmed, mode: 'insensitive' } },
-        take: 3,
+      // The old filter was `content contains <the whole sentence>`, which is true of
+      // almost nothing: nobody's brochure contains the string "Hello, mujhe AACCC ka
+      // eligibility jaanna hai". So it never hit, always fell through to the same three
+      // documents, and the filter was doing nothing but cost. The documents are picked up
+      // whole and the matching happens on passages below, where it can actually work.
+      const docs = await this.prisma.knowledgeDoc.findMany({
+        where:  readable,
+        take:   3,
         select: { name: true, content: true, metadata: true },
       });
-
-      // Fallback: long query had no ILIKE hits → still inject top docs for context
-      if (!docs.length && !isShortQuery) {
-        docs = await this.prisma.knowledgeDoc.findMany({
-          where: readable,
-          take:  3,
-          select: { name: true, content: true, metadata: true },
-        });
-      }
 
       this.logger.log(`KB search businessId=${businessId} query="${trimmed.slice(0, 40)}" found=${docs.length} docs isShort=${isShortQuery}`);
 
       if (!docs.length) return '';
 
       const snippets: string[] = [];
+      const faqHits: { score: number; text: string }[] = [];
+
       for (const doc of docs) {
-        const text = (doc.content ?? '').slice(0, 600);
-        if (text) snippets.push(`[${doc.name}]\n${text}`);
-        // Include FAQs from metadata
-        const meta = doc.metadata as { faqs?: { question: string; answer: string; off?: boolean }[] } | null;
-        if (meta?.faqs?.length) {
-          // A question switched off in the editor is kept for its author and never used
-          // with a customer — including as context the model answers from.
-          const relevant = meta.faqs.filter(f => !f.off).filter(f =>
-            f.question.toLowerCase().includes(trimmed.toLowerCase().slice(0, 30)) ||
-            trimmed.toLowerCase().includes(f.question.toLowerCase().slice(0, 30))
-          ).slice(0, 3);
-          for (const faq of relevant) {
-            snippets.push(`Q: ${faq.question}\nA: ${faq.answer}`);
-          }
+        const content = doc.content ?? '';
+
+        // A question somebody wrote and checked beats a passage the model has to read, so
+        // the FAQs are gathered across every document and the best go in first.
+        const meta = doc.metadata as {
+          faqs?: { question: string; answer: string; off?: boolean }[];
+        } | null;
+        for (const faq of meta?.faqs ?? []) {
+          // Switched off in the editor means kept for its author and never used with a
+          // customer — including as context the model answers from.
+          if (faq.off || !faq.answer?.trim()) continue;
+          const score = faqScore(faq.question, trimmed);
+          if (score >= 0.4) faqHits.push({ score, text: `Q: ${faq.question}\nA: ${faq.answer}` });
+        }
+
+        if (!content) continue;
+
+        if (isShortQuery || keywords.length === 0) {
+          // "Hi" has nothing to search for, so the opening of each document is the best
+          // available answer to "what is this business about".
+          snippets.push(`[${doc.name}]\n${content.slice(0, 900)}`);
+          continue;
+        }
+
+        // The part of the document that mentions what was asked about, rather than its
+        // cover page. On a 148,000-character brochure those are never the same thing.
+        const passages = relevantPassages(content, trimmed, { windowChars: 900, limit: 2 });
+        if (passages.length) {
+          for (const p of passages) snippets.push(`[${doc.name}]\n${p.text}`);
+        } else {
+          snippets.push(`[${doc.name}]\n${content.slice(0, 600)}`);
         }
       }
-      return snippets.join('\n\n');
+
+      faqHits.sort((a, b) => b.score - a.score);
+      const best = faqHits.slice(0, 3).map((f) => f.text);
+
+      this.logger.log(
+        `KB context: ${best.length} FAQ(s), ${snippets.length} passage(s) for "${trimmed.slice(0, 40)}"`,
+      );
+      return [...best, ...snippets].join('\n\n');
     } catch {
       return '';
     }
