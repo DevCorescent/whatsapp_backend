@@ -88,7 +88,11 @@ export class LeadsService {
         include: {
           contact:    { select: { name: true, phone: true, company: true } },
           assignedTo: { select: { name: true } },
-          stage:      { select: { name: true, color: true, outcome: true } },
+          // The id as well as the name. The board drags a card by its stage id: without
+          // it the guard against dropping a card back where it already was never fired,
+          // and — worse — a move that failed could not be put back, so the card stayed in
+          // the new column under a message saying the change had been reverted.
+          stage:      { select: { id: true, name: true, color: true, outcome: true } },
           _count:     { select: { activities: true } },
         },
       }),
