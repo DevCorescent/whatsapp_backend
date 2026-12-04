@@ -522,10 +522,18 @@ export class InboundPipelineService {
     return typeof value === 'string' ? value : JSON.stringify(value);
   }
 
-  /** Whether any step on the canvas files a lead, which decides one Start default. */
-  private flowFilesALead(nodes: unknown): boolean {
+  /**
+   * Whether this flow exists to take an enquiry, which decides one Start default.
+   *
+   * Two signals: it files a lead, or it asks the customer questions. A flow that only
+   * sends a message or offers a menu is navigation, and re-offering a menu to somebody
+   * who already has an enquiry open is harmless; asking them their name again is not.
+   */
+  private flowTakesAnEnquiry(nodes: unknown): boolean {
     const list = Array.isArray(nodes) ? nodes as any[] : [];
-    return list.some((n) => n?.type === 'create_lead' || n?.type === 'qualify_lead');
+    return list.some((n) =>
+      n?.type === 'create_lead' || n?.type === 'qualify_lead' || n?.type === 'question',
+    );
   }
 
   /** The Start step's own settings, read off the saved canvas. */
@@ -562,10 +570,10 @@ export class InboundPipelineService {
     // a name and a city has nothing to ask them. Re-running it reads as a bot that has
     // forgotten the conversation it had yesterday — which is exactly what it did.
     //
-    // Unset means on for any flow that files a lead: that is the behaviour everybody
+    // Unset means on for any flow that takes an enquiry: that is the behaviour everybody
     // expects, and flows built before this setting existed never got the chance to tick
     // it. A flow that genuinely wants to re-run on open enquiries sets it to false.
-    if (skipWithOpenLead ?? this.flowFilesALead(nodes)) {
+    if (skipWithOpenLead ?? this.flowTakesAnEnquiry(nodes)) {
       const open = await this.prisma.lead.findFirst({
         where:  { contactId, businessId, stage: { outcome: 'OPEN' } },
         select: { id: true },
