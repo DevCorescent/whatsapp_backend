@@ -50,6 +50,15 @@ export interface StartNodeData {
    * fresh enquiry, anything sooner is treated as the same one.
    */
   rerun?: FlowRerun;
+  /**
+   * Leave alone anybody who already has an open enquiry.
+   *
+   * A flow that collects a name, a stream and a city is for somebody we do not know yet.
+   * Running it again on a customer whose enquiry is already open asks them everything a
+   * second time — which reads, correctly, as a bot that has forgotten them. They are
+   * answered by the rest of the pipeline instead.
+   */
+  skipWithOpenLead?: boolean;
   /** Minutes of quiet before the same customer may start this flow again. */
   rerunAfterMinutes?: number;
   /**

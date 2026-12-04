@@ -522,14 +522,22 @@ export class InboundPipelineService {
     return typeof value === 'string' ? value : JSON.stringify(value);
   }
 
+  /** Whether any step on the canvas files a lead, which decides one Start default. */
+  private flowFilesALead(nodes: unknown): boolean {
+    const list = Array.isArray(nodes) ? nodes as any[] : [];
+    return list.some((n) => n?.type === 'create_lead' || n?.type === 'qualify_lead');
+  }
+
   /** The Start step's own settings, read off the saved canvas. */
   private startSettings(nodes: unknown): {
     rerun?: string; rerunAfterMinutes?: number; resumeWithinMinutes?: number;
+    skipWithOpenLead?: boolean;
   } {
     const list  = Array.isArray(nodes) ? nodes as any[] : [];
     const start = list.find((n) => n?.type === 'start');
     return (start?.data ?? {}) as {
       rerun?: string; rerunAfterMinutes?: number; resumeWithinMinutes?: number;
+      skipWithOpenLead?: boolean;
     };
   }
 
@@ -542,8 +550,32 @@ export class InboundPipelineService {
    * same one still going, so a customer coming back a week later starts over and one
    * sending four messages in a row does not.
    */
-  private async canStartAgain(flowId: string, nodes: unknown, contactId: string): Promise<boolean> {
-    const { rerun, rerunAfterMinutes } = this.startSettings(nodes);
+  private async canStartAgain(
+    flowId: string,
+    nodes: unknown,
+    contactId: string,
+    businessId: string,
+  ): Promise<boolean> {
+    const { rerun, rerunAfterMinutes, skipWithOpenLead } = this.startSettings(nodes);
+
+    // Somebody whose enquiry is already open is not a stranger, and a flow that collects
+    // a name and a city has nothing to ask them. Re-running it reads as a bot that has
+    // forgotten the conversation it had yesterday — which is exactly what it did.
+    //
+    // Unset means on for any flow that files a lead: that is the behaviour everybody
+    // expects, and flows built before this setting existed never got the chance to tick
+    // it. A flow that genuinely wants to re-run on open enquiries sets it to false.
+    if (skipWithOpenLead ?? this.flowFilesALead(nodes)) {
+      const open = await this.prisma.lead.findFirst({
+        where:  { contactId, businessId, stage: { outcome: 'OPEN' } },
+        select: { id: true },
+      });
+      if (open) {
+        this.logger.log(`Flow ${flowId} skipped for ${contactId}: they already have an open enquiry`);
+        return false;
+      }
+    }
+
     if ((rerun ?? 'always') === 'always') return true;
 
     const last = await this.prisma.flowRun.findFirst({
@@ -696,7 +728,7 @@ export class InboundPipelineService {
         // Which of those this flow wants is set on its Start step.
         const candidates: typeof activeFlows = [];
         for (const f of activeFlows) {
-          if (await this.canStartAgain(f.id, f.nodes, contact.id)) candidates.push(f);
+          if (await this.canStartAgain(f.id, f.nodes, contact.id, businessId)) candidates.push(f);
         }
 
         // Priority 1: KEYWORD
