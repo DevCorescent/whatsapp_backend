@@ -48,6 +48,9 @@ function escapeHtml(v: string): string {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 }
 
+/** The triggers the assistant understands; anything else is treated as INBOUND. */
+const AI_TRIGGERS = ['INBOUND', 'FIRST_MESSAGE', 'KEYWORD'];
+
 @Injectable()
 export class SettingsService {
   private readonly logger = new Logger(SettingsService.name);
@@ -292,7 +295,7 @@ export class SettingsService {
       }),
       this.prisma.business.findUnique({
         where:  { id: businessId },
-        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, aiMemoryMinutes: true, name: true },
+        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true, name: true },
       }),
     ]);
     const { name: businessName, ...businessSettings } = business ?? { name: null };
@@ -309,6 +312,7 @@ export class SettingsService {
     aiInstructions?: unknown; aiPersonality?: string; aiResponseTone?: string;
     aiTemperature?: number; aiMaxTokens?: number; aiMemoryMinutes?: number;
     autoReply?: boolean; autoReplyDelay?: number; offHoursMessage?: string;
+    aiTrigger?: string; aiTriggerKeywords?: string[]; aiOffHoursOnly?: boolean;
   }) {
     await this.getBusiness(scope); // 404 guard
 
@@ -330,6 +334,18 @@ export class SettingsService {
     if (data.aiMaxTokens     !== undefined) bizData.aiMaxTokens     = data.aiMaxTokens;
     if (data.aiMemoryMinutes !== undefined) bizData.aiMemoryMinutes = Math.max(0, Math.trunc(data.aiMemoryMinutes));
     if (data.offHoursMessage !== undefined) bizData.offHoursMessage = data.offHoursMessage;
+    if (data.aiOffHoursOnly  !== undefined) bizData.aiOffHoursOnly  = data.aiOffHoursOnly;
+    // An unrecognised trigger would quietly stop the assistant answering anybody, so an
+    // unknown value falls back to the one that answers everything.
+    if (data.aiTrigger !== undefined) {
+      bizData.aiTrigger = AI_TRIGGERS.includes(data.aiTrigger) ? data.aiTrigger : 'INBOUND';
+    }
+    if (data.aiTriggerKeywords !== undefined) {
+      bizData.aiTriggerKeywords = data.aiTriggerKeywords
+        .map((k) => k.trim())
+        .filter(Boolean)
+        .slice(0, 50);
+    }
 
     const [settings, business] = await Promise.all([
       Object.keys(tenantData).length > 0
@@ -347,11 +363,11 @@ export class SettingsService {
         ? this.prisma.business.update({
             where:  { id: scope.businessId },
             data:   bizData,
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true },
           })
         : this.prisma.business.findUnique({
             where:  { id: scope.businessId },
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true },
           }),
     ]);
 

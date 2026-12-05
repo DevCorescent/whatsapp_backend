@@ -32,6 +32,24 @@ const WA_API_VERSION = 'v20.0';
 
 interface WACreds { phoneNumberId: string; apiKey: string }
 
+/**
+ * Variables the engine seeds itself, which belong to nobody's answer.
+ *
+ * They are excluded when the collected answers are written onto an enquiry: the contact's
+ * own name and number are already on the contact, and leadId is our own bookkeeping.
+ */
+const RUNTIME_VARS = new Set(['contactId', 'contactName', 'contactPhone', 'leadId']);
+
+/** "neetScore" → "Neet score", so an enquiry reads like a note somebody wrote. */
+function labelForVariable(name: string): string {
+  const words = name
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
+    .trim()
+    .toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // System-prompt builder (mirrors lib/aiInstructions.ts).
 // Full structured-instructions compilation is not ported — we use the free-text
@@ -184,6 +202,12 @@ export class InboundPipelineService {
       this.logger.log(`AutoReply isAiActive=${live?.isAiActive} conv=${opts.conversationId}`);
       if (!live?.isAiActive) return;
 
+      const why = await this.aiTriggerBlocks(cfg, opts, conversation);
+      if (why) {
+        this.logger.log(`AutoReply skipped (${why}) conv=${opts.conversationId}`);
+        return;
+      }
+
       const delayMs = (cfg.autoReplyDelay ?? 0) * 1000;
       const run = () => this.handleAutoReply(cfg, conversation, contact, creds).catch((err) =>
         this.logger.error(`handleAutoReply failed conv=${opts.conversationId}`, err?.message ?? err),
@@ -289,6 +313,46 @@ export class InboundPipelineService {
     // A handover is also a good moment to judge the lead, if that is the chosen trigger.
     void this.maybeQualify(opts.conversationId, 'ON_HANDOVER');
     return true;
+  }
+
+  /**
+   * Why this message is not one the assistant answers, or null when it is.
+   *
+   * "Auto-reply on" used to mean every message a flow did not handle. That is right for
+   * a business running the bot as its front door and wrong for one whose agents want the
+   * first word, so the trigger is now a choice — the same choice a flow's Start step has
+   * had all along.
+   */
+  private async aiTriggerBlocks(
+    cfg: { aiTrigger: string; aiTriggerKeywords: string[]; aiOffHoursOnly: boolean },
+    opts: { tenantId: string; businessId: string; conversationId: string; content: string },
+    conversation: { id: string },
+  ): Promise<string | null> {
+    if (cfg.aiOffHoursOnly && await this.withinBusinessHours(opts.tenantId, opts.businessId)) {
+      return 'inside business hours';
+    }
+
+    if (cfg.aiTrigger === 'FIRST_MESSAGE') {
+      // Their first ever, not the first of this thread: a returning customer is someone
+      // the business has already met, and answering them is an agent's job by this choice.
+      const earlier = await this.prisma.message.count({
+        where: { conversationId: conversation.id, direction: 'INBOUND' },
+      });
+      if (earlier > 1) return 'not their first message';
+      return null;
+    }
+
+    if (cfg.aiTrigger === 'KEYWORD') {
+      const words = (cfg.aiTriggerKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean);
+      // No keywords listed would silence the assistant completely, which nobody means by
+      // choosing this. Treated as "answer everything" until a word is added.
+      if (!words.length) return null;
+      const text = (opts.content ?? '').toLowerCase();
+      if (!words.some((w) => text.includes(w))) return 'no keyword matched';
+      return null;
+    }
+
+    return null;
   }
 
   /** Whether now is inside the business hours set in general settings. */
@@ -944,6 +1008,19 @@ export class InboundPipelineService {
             return 'This workspace has no pipeline stage yet, so no enquiry was opened';
           }
 
+          // Everything the flow asked for, written onto the enquiry itself.
+          //
+          // The answers were being kept only in the run's variables, which the leads
+          // screen does not read and an export does not include — so a flow could ask a
+          // customer four questions and the enquiry that came out of it carried a title
+          // and nothing else. Whoever picks the lead up needs the answers.
+          const notes = Object.entries(nodeVars)
+            .filter(([k, v]) =>
+              !RUNTIME_VARS.has(k) && v !== undefined && v !== null && String(v).trim() !== '',
+            )
+            .map(([k, v]) => `${labelForVariable(k)}: ${String(v).trim()}`)
+            .join('\n');
+
           const lead = await this.prisma.lead.create({
             data: {
               tenantId:    conversation.tenantId,
@@ -952,6 +1029,7 @@ export class InboundPipelineService {
               stageId:     stage.id,
               title:       render(node.title) || `${contact.name || contact.phone} — ${flow.name}`,
               qualifiedBy: 'CHATBOT',
+              ...(notes ? { notes } : {}),
             },
             select: { id: true },
           });
@@ -1378,6 +1456,7 @@ export class InboundPipelineService {
           aiModel: true, aiPersonality: true, aiSystemPrompt: true,
           aiInstructions: true, aiTemperature: true, aiMaxTokens: true, name: true,
           aiMemoryMinutes: true,
+          aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true,
         },
       }),
       this.prisma.tenantSettings.findUnique({
@@ -1392,6 +1471,9 @@ export class InboundPipelineService {
     return {
       aiEnabled,
       autoReply,
+      aiTrigger:         (business as any)?.aiTrigger ?? 'INBOUND',
+      aiTriggerKeywords: ((business as any)?.aiTriggerKeywords ?? []) as string[],
+      aiOffHoursOnly:    Boolean((business as any)?.aiOffHoursOnly),
       autoReplyDelay: (business as any)?.autoReplyDelay ?? (tenant as any)?.autoReplyDelay ?? 0,
       aiModel:        (tenant as any)?.aiModel        || (business as any)?.aiModel,
       aiPersonality:  (tenant as any)?.aiPersonality  || (business as any)?.aiPersonality,

@@ -111,6 +111,14 @@ model Business {
   /// returning after longer than this is answered fresh rather than in the context of
   /// whatever they were discussing before.
   aiMemoryMinutes       Int                      @default(720)
+  /// Which inbound messages the assistant answers, now that "every one a flow did not
+  /// handle" turned out to be too blunt for businesses whose agents want the first word.
+  /// INBOUND — any message no flow took. FIRST_MESSAGE — only a contact's very first.
+  /// KEYWORD — only when the message matches aiTriggerKeywords.
+  aiTrigger             String                   @default("INBOUND")
+  aiTriggerKeywords     String[]
+  /// During business hours the message waits for a person instead.
+  aiOffHoursOnly        Boolean                  @default(false)
   offHoursMessage       String?
   createdAt             DateTime                 @default(now())
   updatedAt             DateTime                 @updatedAt

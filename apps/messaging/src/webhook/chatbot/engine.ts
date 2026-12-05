@@ -183,6 +183,12 @@ export function renderTemplate(template: string | undefined, vars: FlowVariables
  * typed with spaces, brackets or a +91 is a phone number, and bouncing it would be the
  * rudest possible way to collect one.
  */
+/** Refused answers to one question before a person is brought in. */
+const QUESTION_ATTEMPT_LIMIT = 3;
+
+/** Where that count is kept, beside the menu's own. */
+const QUESTION_ATTEMPTS_VAR = "__questionAttempts";
+
 export function questionComplaint(expect: string | undefined, input: string): string | null {
   const value = (input ?? "").trim();
   if (!value) return "Sorry, I did not catch that. Could you type it again?";
@@ -281,6 +287,28 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
     // refused and the question is put again, rather than filed and forgotten.
     const complaint = questionComplaint(q.validation, opts.input);
     if (complaint) {
+      // Refusing an answer and asking again is right once or twice. Doing it without a
+      // limit is the same trap the menu had: a customer who cannot give what the step
+      // wants — because they misread it, or because the step is asking the wrong thing —
+      // gets the same complaint back forever. After the limit a person takes over, and
+      // the answer they did give is kept rather than thrown away.
+      const tries = Number(variables[QUESTION_ATTEMPTS_VAR] ?? "0") + 1;
+      variables[QUESTION_ATTEMPTS_VAR] = String(tries);
+      if (tries > QUESTION_ATTEMPT_LIMIT) {
+        variables[QUESTION_ATTEMPTS_VAR] = "0";
+        if (q.variable) variables[q.variable] = opts.input;
+        return {
+          actions: [
+            ...actions,
+            { type: "handoff", nodeId: start.id, handoff: { note: `Customer could not answer "${q.question ?? q.label ?? "a question"}"` } },
+          ],
+          variables, menuChoice,
+          stoppedAtNodeId: start.id,
+          awaitingQuestionId: null,
+          status: "ended",
+          handoff: true,
+        };
+      }
       actions.push({ type: "message", nodeId: start.id, text: complaint });
       return {
         actions, variables, menuChoice,
@@ -291,6 +319,8 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
       };
     }
 
+    // Accepted: the next question that refuses an answer starts from a full budget.
+    variables[QUESTION_ATTEMPTS_VAR] = '0';
     if (q.variable) variables[q.variable] = opts.input.trim();
     currentId = nextNodeId(doc, start.id);
   } else if (start.type === "start") {
@@ -640,26 +670,33 @@ function resumeMenu(
   const limit = Math.max(1, d.maxAttempts ?? 2);
   const fallback = d.fallback ?? "repeat";
 
-  if (attempts > limit && fallback !== "repeat") {
-    if (fallback === "handoff") {
-      return {
-        nextId: null,
-        result: {
-          actions: [{ type: "handoff", nodeId: node.id, handoff: { note: "Customer could not pick a menu option" } }],
-          variables,
-          stoppedAtNodeId: node.id,
-          awaitingQuestionId: null,
-          status: "ended",
-          handoff: true,
-        },
-      };
-    }
+  // The limit applies whatever the fallback is.
+  //
+  // It used to be skipped entirely for "repeat" — the default, and the one every menu
+  // built in the UI carries — so maxAttempts was a knob that did nothing and a customer
+  // typing anything but an option got the same menu back forever, with no way out of it.
+  // A menu re-sent a third time is not going to work the fourth; a person is the answer.
+  if (attempts > limit) {
     // branch — leave via the reserved "No match" handle, if one is wired.
-    const out = nextNodeId(doc, node.id, MENU_NO_MATCH_HANDLE);
-    if (out) {
-      variables[MENU_ATTEMPTS_VAR] = "0";
-      return { nextId: out };
+    if (fallback !== "handoff") {
+      const out = nextNodeId(doc, node.id, MENU_NO_MATCH_HANDLE);
+      if (out) {
+        variables[MENU_ATTEMPTS_VAR] = "0";
+        return { nextId: out };
+      }
     }
+    variables[MENU_ATTEMPTS_VAR] = "0";
+    return {
+      nextId: null,
+      result: {
+        actions: [{ type: "handoff", nodeId: node.id, handoff: { note: "Customer could not pick a menu option" } }],
+        variables,
+        stoppedAtNodeId: node.id,
+        awaitingQuestionId: null,
+        status: "ended",
+        handoff: true,
+      },
+    };
   }
 
   // Ask again, saying what went wrong first. Repeating the menu with no
