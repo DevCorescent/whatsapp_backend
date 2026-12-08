@@ -62,22 +62,26 @@ export function recordAiUsage(
 /**
  * What a thousand tokens costs, in paise, per model family.
  *
- * Prices move and differ by provider, so this is a stated estimate rather than a billing
- * source of truth — every figure built on it is labelled as an estimate in the UI. One
- * blended rate per family, because the split between prompt and completion tokens on this
- * workload is dominated by the prompt.
+ * Blended per family — the prompt dominates this workload, so one rate per family is
+ * closer than it looks — and rounded up from published list prices at roughly ₹88 to the
+ * dollar. Prices move and differ by provider, so this is a stated estimate rather than a
+ * billing source of truth, and every figure built on it is labelled as an estimate where
+ * it is shown. Rounded up rather than down on purpose: a cost that turns out lower than
+ * quoted is a pleasant surprise, and the reverse is not.
+ *
+ * Change these here; nothing else holds a price.
  */
 const PAISE_PER_1K: { match: RegExp; paise: number }[] = [
-  { match: /gpt-4o-mini|4o-mini/i,       paise: 12 },
-  { match: /gpt-4o|gpt-4\.1/i,           paise: 210 },
-  { match: /claude.*haiku/i,             paise: 25 },
-  { match: /claude.*sonnet/i,            paise: 250 },
-  { match: /llama.*70b|llama-3\.3/i,     paise: 7 },
-  { match: /llama.*8b|gemma|mistral/i,   paise: 3 },
+  { match: /gpt-4o-mini|4o-mini/i,       paise: 3 },
+  { match: /gpt-4o|gpt-4\.1/i,           paise: 40 },
+  { match: /claude.*haiku/i,             paise: 15 },
+  { match: /claude.*sonnet/i,            paise: 50 },
+  { match: /llama.*70b|llama-3\.3/i,     paise: 2 },
+  { match: /llama.*8b|gemma|mistral/i,   paise: 1 },
 ];
 
 /** A blended fallback for a model nobody has priced yet. */
-const DEFAULT_PAISE_PER_1K = 10;
+const DEFAULT_PAISE_PER_1K = 5;
 
 /** Estimated rupees for a token count on a given model. */
 export function estimateRupees(totalTokens: number, model: string): number {
