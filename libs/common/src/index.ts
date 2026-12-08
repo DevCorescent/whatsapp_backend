@@ -20,6 +20,7 @@ export * from './whatsapp/meta-media';
 export * from './whatsapp/send-errors';
 export * from './ai/llm.service';
 export * from './ai/ai-usage';
+export * from './ai/ai-token-budget';
 export * from './ai/llm.module';
 export * from './handover/handover.service';
 export * from './handover/handover.module';

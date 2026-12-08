@@ -1514,6 +1514,16 @@ model Plan {
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
   aiCredits             Int            @default(0)
+  /// AI tokens this plan allows per billing period. 0 means unlimited.
+  ///
+  /// Tokens rather than requests, because a request is not a unit of anything: one long
+  /// auto-reply costs ten times what an answer check does, and a plan priced in requests
+  /// charges the same for both.
+  aiTokenLimit          Int            @default(0)
+  /// Most AI tokens one conversation may use. 0 means no per-chat cap.
+  ///
+  /// The cap that stops one customer, or one loop, spending a month's allowance.
+  aiTokensPerChat       Int            @default(0)
   maxStorageMb          Int            @default(1024)
   stripePriceId         String?
   allowExport           Boolean        @default(true)
@@ -1571,6 +1581,15 @@ model Subscription {
   /// Not reset by a renewal: somebody who paid for a thousand replies has a thousand
   /// replies, not a thousand replies before Tuesday.
   aiCreditsExtra     Int                @default(0)
+  /// AI tokens spent in the period named by aiCreditsPeriodStart.
+  aiTokensUsed       Int                @default(0)
+  /// Tokens a super-admin handed over for nothing, spent once the plan's own
+  /// allowance runs out. Not cleared by a renewal: a gift is a gift.
+  aiTokensGranted    Int                @default(0)
+  /// Set by a super-admin to lift the token limit for this account alone, whatever
+  /// its plan says. The plan stays as it is, so a later plan change does not quietly
+  /// take the exemption away.
+  aiTokensUnlimited  Boolean            @default(false)
   cancelAtPeriodEnd  Boolean            @default(false)
   /// Set when a super-admin assigned this plan by hand and Stripe cannot know
   /// about it — an offline-invoiced custom tier with no Stripe price.

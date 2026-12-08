@@ -49,6 +49,7 @@ const CMS_SECTION_KEYS = Object.keys(CMS_SECTIONS_META);
 const PLAN_NUMBERS = [
   'priceMonthly', 'priceAnnual', 'maxContacts', 'maxMsgPerMonth', 'maxAgents',
   'maxCampaigns', 'maxFlows', 'sortOrder', 'aiCredits', 'maxStorageMb', 'maxBusinesses',
+  'aiTokenLimit', 'aiTokensPerChat',
   'maxCampaignRecipients', 'maxKnowledgeDocs', 'maxMsgPerDay', 'maxMsgPerHour',
   'maxQuickReplies', 'maxTemplates', 'maxUploadMb', 'retentionDays',
 ] as const;
@@ -2451,6 +2452,10 @@ export class AdminService {
       currentPeriodEnd?: string;
       trialEndsAt?: string | null;
       resetUsage?: boolean;
+      /** Lift the token limit for this account alone, whatever its plan says. */
+      aiTokensUnlimited?: boolean;
+      /** Tokens handed over for nothing, spent after the plan's own allowance. */
+      aiTokensGranted?: number;
     },
   ) {
     await this.guard(scope, 'platform.tenants.manage');
@@ -2476,7 +2481,16 @@ export class AdminService {
         ...(data.trialEndsAt !== undefined
           ? { trialEndsAt: data.trialEndsAt ? new Date(data.trialEndsAt) : null }
           : {}),
-        ...(data.resetUsage ? { aiCreditsUsed: 0 } : {}),
+        ...(data.resetUsage ? { aiCreditsUsed: 0, aiTokensUsed: 0 } : {}),
+        ...(data.aiTokensUnlimited !== undefined
+          ? { aiTokensUnlimited: data.aiTokensUnlimited }
+          : {}),
+        // Set, not incremented: the field is the size of the gift, and a super-admin
+        // typing 50,000 into a box means the account has 50,000 granted — not 50,000
+        // more than whatever was there, which is impossible to reason about from a form.
+        ...(data.aiTokensGranted !== undefined
+          ? { aiTokensGranted: Math.max(0, Math.trunc(data.aiTokensGranted)) }
+          : {}),
       },
     });
 

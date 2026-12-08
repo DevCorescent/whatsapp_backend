@@ -20,6 +20,7 @@ export interface AiUsageContext {
 /** The slice of Prisma this needs, so callers are not forced to pass the whole client. */
 export interface AiUsageWriter {
   aiUsage: { create(args: { data: Record<string, unknown> }): Promise<unknown> };
+  subscription: { updateMany(args: any): Promise<unknown> };
 }
 
 /**
@@ -54,6 +55,16 @@ export function recordAiUsage(
           leadId:           ctx.leadId ?? null,
           flowId:           ctx.flowId ?? null,
         },
+      })
+      .catch(() => undefined);
+
+    // The period counter the token limit is read against. Kept on the subscription
+    // rather than summed from the log on every message: the log is append-only and
+    // grows for ever, and this is read before every single AI call.
+    void prisma.subscription
+      .updateMany({
+        where: { tenantId: ctx.tenantId },
+        data:  { aiTokensUsed: { increment: usage.totalTokens } },
       })
       .catch(() => undefined);
   };

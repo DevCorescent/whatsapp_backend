@@ -560,6 +560,7 @@ export class AdminController {
       planId?: string; status?: string; billingCycle?: string;
       currentPeriodStart?: string; currentPeriodEnd?: string;
       trialEndsAt?: string | null; resetUsage?: boolean;
+      aiTokensUnlimited?: boolean; aiTokensGranted?: number;
     },
   ) {
     return this.svc.updateTenantSubscription(scope, id, body);

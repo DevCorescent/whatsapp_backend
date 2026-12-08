@@ -46,6 +46,30 @@ function isValidUrl(url?: string): boolean {
   }
 }
 
+/**
+ * Does this text read like it is asking the customer for something?
+ *
+ * The trap it exists for: a question typed into a Message step. A Message sends and moves
+ * straight on — it never waits for a reply and has nowhere to put one — so "Whats your
+ * NEET Score?" was asked of every customer and the answer thrown away every time, while
+ * the flow validated, published and ran without a word about it.
+ *
+ * Deliberately narrow, and only ever a warning: "Thanks — any questions?" belongs in a
+ * Message step, so a question mark alone cannot prove anything is wrong.
+ *
+ * Mirrors looksLikeAQuestion in lib/chatbot/validation.ts — same words, same verdict.
+ */
+function looksLikeAQuestion(text?: string): boolean {
+  const t = (text ?? '').trim();
+  if (!t) return false;
+  if (/\?\s*$/.test(t)) return true;
+  return /^(what|which|who|whose|where|when|why|how|do you|did you|are you|can you|could you|please (?:send|share|tell|give|enter|type)|kya|kaun|kahan|kab|kitna|kitne|kitni|aapka|aapki|apna|apni|batao|bataiye|bhejiye)/i.test(t);
+}
+
+const MESSAGE_ASKS_HINT =
+  'reads like a question, but a Message step does not wait for a reply or keep one. ' +
+  'Use a Question step if you want to save the answer.';
+
 function reachableFrom(edges: FlowEdgeLike[], startId: string): Set<string> {
   const adj = new Map<string, string[]>();
   for (const e of edges) {
@@ -140,6 +164,9 @@ export function validateFlowDocument(rawNodes: unknown, rawEdges: unknown): Flow
 
     if (node.type === 'message' && !(d.text as string)?.trim() && !(d.mediaUrl as string)?.trim()) {
       add('empty_message', 'error', `Message "${labelOf(node)}" has no text or media.`, node.id);
+    }
+    if (node.type === 'message' && looksLikeAQuestion(d.text as string)) {
+      add('message_asks_a_question', 'warning', `"${labelOf(node)}" ${MESSAGE_ASKS_HINT}`, node.id);
     }
     if (node.type === 'question' && !(d.variable as string)?.trim()) {
       // A warning, not a blocker — see the note in lib/chatbot/validation.ts. Publishing

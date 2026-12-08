@@ -13,7 +13,7 @@ import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
   normalizePhone, assertOutboundUrl, flattenJson, variableNameFor, aiAnswersByDefault,
-  recordAiUsage,
+  recordAiUsage, aiTokenBudget,
   relevantPassages, faqScore, keywordsOf,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
@@ -221,6 +221,14 @@ export class InboundPipelineService {
       const why = await this.aiTriggerBlocks(cfg, opts, conversation);
       if (why) {
         this.logger.log(`AutoReply skipped (${why}) conv=${opts.conversationId}`);
+        return;
+      }
+
+      // What the account has left to spend. The message still lands in the inbox for a
+      // person either way — running out of tokens stops the bot, not the business.
+      const budget = await aiTokenBudget(this.prisma, opts.tenantId, conversation.id);
+      if (!budget.allowed) {
+        this.logger.warn(`AutoReply skipped — ${budget.reason} conv=${opts.conversationId}`);
         return;
       }
 
@@ -978,6 +986,11 @@ export class InboundPipelineService {
 
         callAi: async (node, nodeVars) => {
           const prompt = node.prompt ?? 'Answer the customer message helpfully.';
+          const budget = await aiTokenBudget(this.prisma, conversation.tenantId, conversation.id);
+          if (!budget.allowed) {
+            this.logger.warn(`Flow AI step skipped — ${budget.reason} flow=${flow.id}`);
+            return '';
+          }
           return this.callAi(prompt, nodeVars, node.model, node.temperature, {
             tenantId:       conversation.tenantId,
             businessId:     conversation.businessId,
@@ -1637,6 +1650,15 @@ export class InboundPipelineService {
   ): Promise<string | null> {
     const answer = (ask.answer ?? '').trim();
     if (!answer) return null;
+
+    // Out of tokens means the answer is taken as given, exactly as an unreachable model
+    // is: the check is an improvement on accepting everything, never a gate in front of
+    // the customer.
+    const budget = await aiTokenBudget(this.prisma, ctx.tenantId, ctx.conversationId);
+    if (!budget.allowed) {
+      this.logger.warn(`Answer check skipped — ${budget.reason} conv=${ctx.conversationId}`);
+      return null;
+    }
 
     const verdict = await this.llm.completeJson<{ ok?: boolean; say?: string }>(
       [
