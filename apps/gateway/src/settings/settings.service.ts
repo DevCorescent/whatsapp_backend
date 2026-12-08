@@ -295,7 +295,7 @@ export class SettingsService {
       }),
       this.prisma.business.findUnique({
         where:  { id: businessId },
-        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true, name: true },
+        select: { aiTemperature: true, aiMaxTokens: true, aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true, aiModelError: true, aiModelErrorAt: true, name: true },
       }),
     ]);
     const { name: businessName, ...businessSettings } = business ?? { name: null };
@@ -363,11 +363,11 @@ export class SettingsService {
         ? this.prisma.business.update({
             where:  { id: scope.businessId },
             data:   bizData,
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true, aiModelError: true, aiModelErrorAt: true },
           })
         : this.prisma.business.findUnique({
             where:  { id: scope.businessId },
-            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true },
+            select: { aiSystemPrompt: true, aiInstructions: true, aiResponseTone: true, aiTemperature: true, aiMaxTokens: true, offHoursMessage: true, aiMemoryMinutes: true, aiTrigger: true, aiTriggerKeywords: true, aiOffHoursOnly: true, aiModelError: true, aiModelErrorAt: true },
           }),
     ]);
 

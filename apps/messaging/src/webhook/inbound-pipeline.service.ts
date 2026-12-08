@@ -29,6 +29,9 @@ const DEFAULT_RESUME_MINUTES = 1440;
 
 /** How far back the assistant reads, when the workspace does not say. */
 const DEFAULT_AI_MEMORY_MINUTES = 720;
+
+/** How often the account is told that its chosen model is broken. */
+const MODEL_ALERT_EVERY_MS = 6 * 60 * 60 * 1000;
 const WA_API_VERSION = 'v20.0';
 
 interface WACreds { phoneNumberId: string; apiKey: string }
@@ -384,6 +387,72 @@ export class InboundPipelineService {
     }
 
     return null;
+  }
+
+  /**
+   * Tell the people who own the account that their chosen model has stopped working.
+   *
+   * We found out that a provider had withdrawn a model from our own server log. The
+   * business whose customers were getting silence had no way to know at all — their
+   * settings screen showed the model they picked, the replies simply never arrived.
+   *
+   * Written to the business so the settings screen can say it, and notified once rather
+   * than on every inbound message: a broken model fails on all of them, and burying the
+   * one useful warning under four hundred copies of itself is its own kind of silence.
+   */
+  private async noteModelStatus(
+    tenantId: string,
+    businessId: string,
+    issue: string | null,
+  ): Promise<void> {
+    try {
+      const current = await this.prisma.business.findUnique({
+        where:  { id: businessId },
+        select: { aiModelError: true, aiModelErrorAt: true },
+      });
+
+      // Working again: clear it, so a fixed setting stops shouting.
+      if (!issue) {
+        if (current?.aiModelError) {
+          await this.prisma.business.update({
+            where: { id: businessId },
+            data:  { aiModelError: null, aiModelErrorAt: null },
+          });
+          this.logger.log(`AI model is working again for business ${businessId}`);
+        }
+        return;
+      }
+
+      const sameAsBefore = current?.aiModelError === issue;
+      const toldRecently =
+        current?.aiModelErrorAt != null &&
+        Date.now() - current.aiModelErrorAt.getTime() < MODEL_ALERT_EVERY_MS;
+
+      await this.prisma.business.update({
+        where: { id: businessId },
+        // The timestamp is the "last told" marker, so it only moves when we tell them.
+        data:  { aiModelError: issue, ...(sameAsBefore && toldRecently ? {} : { aiModelErrorAt: new Date() }) },
+      });
+
+      if (sameAsBefore && toldRecently) return;
+
+      await this.notifications.notify({
+        tenantId,
+        businessId,
+        recipients: { roles: ['TENANT_OWNER', 'ADMIN'] },
+        type:       'SYSTEM',
+        title:      'AI replies are failing',
+        body:
+          `${issue} Replies are going out on the workspace default model for now. ` +
+          `Open AI settings and choose a model that is still available.`,
+        href:       '/ai-settings',
+        dedupeKey:  `ai-model-error:${businessId}`,
+      });
+      this.logger.warn(`Told ${tenantId} that their AI model is broken: ${issue}`);
+    } catch (err) {
+      // Reporting a problem must never become a second problem.
+      this.logger.warn(`Could not record the AI model status: ${(err as Error)?.message ?? err}`);
+    }
   }
 
   /** Whether now is inside the business hours set in general settings. */
@@ -1635,6 +1704,12 @@ export class InboundPipelineService {
       {
         model, temperature, maxTokens,
         ...(meter ? { onUsage: recordAiUsage(this.prisma, meter) } : {}),
+        ...(meter
+          ? {
+              onModelStatus: (issue: string | null) =>
+                void this.noteModelStatus(meter.tenantId, meter.businessId, issue),
+            }
+          : {}),
       },
     );
   }

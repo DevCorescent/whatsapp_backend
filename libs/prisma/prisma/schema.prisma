@@ -115,6 +115,14 @@ model Business {
   /// handle" turned out to be too blunt for businesses whose agents want the first word.
   /// INBOUND — any message no flow took. FIRST_MESSAGE — only a contact's very first.
   /// KEYWORD — only when the message matches aiTriggerKeywords.
+  /// Why the chosen AI model last failed, and when — null while it is working.
+  ///
+  /// A provider can withdraw a model without warning, and when one did, every reply came
+  /// back 404 and every customer got silence. The only trace was a line in our server
+  /// log, which the business that owns the account cannot see. So it is written here,
+  /// where their own AI settings screen can say it out loud.
+  aiModelError          String?
+  aiModelErrorAt        DateTime?
   aiTrigger             String                   @default("INBOUND")
   aiTriggerKeywords     String[]
   /// During business hours the message waits for a person instead.

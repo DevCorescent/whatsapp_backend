@@ -26,6 +26,15 @@ export interface LlmOptions {
    * by mishandling it.
    */
   onUsage?: (usage: LlmUsage) => void;
+  /**
+   * Told whether the model the caller asked for actually worked.
+   *
+   * Called with a plain sentence when the chosen model was refused and the default was
+   * used instead, or with null when it worked — so whoever owns the account can be shown
+   * the problem and have it cleared again without anyone reading a log. Only called when
+   * a model was explicitly chosen; there is nothing to report about the default.
+   */
+  onModelStatus?: (issue: string | null) => void;
 }
 
 /**
@@ -69,6 +78,7 @@ export class LlmService {
     const chosen = openRouterKey && opts.model?.includes('/') ? opts.model : null;
 
     const first = await this.callProvider(messages, opts, chosen ?? this.defaultModel());
+    if (first.ok && chosen) opts.onModelStatus?.(null);
     if (first.ok || !chosen) return first.text;
 
     // The workspace's chosen model no longer exists, or the provider refuses it.
@@ -82,6 +92,11 @@ export class LlmService {
     this.logger.error(
       `Model ${chosen} is unusable (${first.status}) — falling back to ${this.defaultModel()}. ` +
       `Change the model in AI settings.`,
+    );
+    opts.onModelStatus?.(
+      first.status === 404
+        ? `The model ${chosen} is no longer offered by the provider.`
+        : `The model ${chosen} was refused by the provider (error ${first.status}).`,
     );
     const retry = await this.callProvider(messages, opts, this.defaultModel());
     return retry.text;
