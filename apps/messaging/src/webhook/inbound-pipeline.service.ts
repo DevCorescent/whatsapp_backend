@@ -41,6 +41,21 @@ interface WACreds { phoneNumberId: string; apiKey: string }
  */
 const RUNTIME_VARS = new Set(['contactId', 'contactName', 'contactPhone', 'leadId']);
 
+/**
+ * What every flow knows about the customer before it asks them anything.
+ *
+ * The name falls back to the number: a flow that greets somebody by name reads worse with
+ * a gap than with a number in it, and a visible number tells the author this contact has
+ * no name — where a blank just looks like their own typo.
+ */
+function builtInVariables(contact: { id: string; name?: string | null; phone: string }): FlowVariables {
+  return {
+    contactId:    contact.id,
+    contactName:  (contact.name ?? '').trim() || contact.phone,
+    contactPhone: contact.phone,
+  };
+}
+
 /** "neetScore" → "Neet score", so an enquiry reads like a note somebody wrote. */
 function labelForVariable(name: string): string {
   const words = name
@@ -555,12 +570,7 @@ export class InboundPipelineService {
       conversation.businessId,
       conversation.whatsappIntegrationId ?? null,
     );
-    const initialVariables: FlowVariables = {
-      ...variables,
-      contactId: contact.id,
-      contactName: contact.name,
-      contactPhone: contact.phone,
-    };
+    const initialVariables: FlowVariables = { ...variables, ...builtInVariables(contact) };
     await this.executeFlow(
       flow.tenantId,
       flow.businessId,
@@ -831,7 +841,12 @@ export class InboundPipelineService {
 
         flowId     = matched.id;
         fromNodeId = undefined;
-        vars       = {};
+        // The customer's own details, which a keyword-started flow never got.
+        //
+        // Only an event-triggered flow seeded these, so every flow started by a keyword
+        // or an inbound message rendered {{contactName}} as nothing at all — the client's
+        // own greeting went out as "Hello , Whats your NEET Score?" to every customer.
+        vars       = builtInVariables(contact);
       }
     }
 
@@ -1023,6 +1038,9 @@ export class InboundPipelineService {
           // and nothing else. Whoever picks the lead up needs the answers.
           const notes = Object.entries(nodeVars)
             .filter(([k, v]) =>
+              // Anything the engine keeps for itself is prefixed, and "Menu attempts: 0"
+              // on somebody's enquiry is noise the person reading it has to look past.
+              !k.startsWith('__') &&
               !RUNTIME_VARS.has(k) && v !== undefined && v !== null && String(v).trim() !== '',
             )
             .map(([k, v]) => `${labelForVariable(k)}: ${String(v).trim()}`)
