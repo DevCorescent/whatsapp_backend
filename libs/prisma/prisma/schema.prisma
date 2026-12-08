@@ -1128,6 +1128,39 @@ model UserPermission {
 /// In the database rather than in code because what a pack costs is a commercial
 /// decision, not a deployment: it was a constant, so changing a price meant a developer
 /// and a release. The platform owner sets these from the admin panel.
+/// Every call made to the language model, with what it cost in tokens.
+///
+/// "AI auto-reply on" was billed as one credit per request, which answers neither of the
+/// two questions a business actually asks: what did this enquiry cost us, and is the bot
+/// worth running. The provider returns a token count on every reply and it was being
+/// thrown away.
+///
+/// Deliberately a flat table with plain ids and no relations: it is an append-only meter
+/// that must never slow down or fail the message it is measuring, nothing reads it by
+/// walking a relation, and a cascade delete on a conversation should not erase the
+/// billing record of work already paid for.
+model AiUsage {
+  id               String   @id @default(cuid())
+  tenantId         String
+  businessId       String
+  /// Where the call came from: AUTO_REPLY, FLOW_AI, ANSWER_CHECK, QUALIFY or MANUAL.
+  purpose          String
+  model            String
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  conversationId   String?
+  leadId           String?
+  flowId           String?
+  createdAt        DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([businessId, createdAt])
+  @@index([conversationId])
+  @@index([leadId])
+  @@map("ai_usage")
+}
+
 model AiCreditPack {
   id         String   @id @default(cuid())
   /// Replies this pack adds.

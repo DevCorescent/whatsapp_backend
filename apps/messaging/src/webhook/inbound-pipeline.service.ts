@@ -13,6 +13,7 @@ import {
   decryptSecret, MessageEventsService, HandoverService, LeadQualificationService, LlmService,
   NotificationsService, MANAGER_ROLES,
   normalizePhone, assertOutboundUrl, flattenJson, variableNameFor, aiAnswersByDefault,
+  recordAiUsage,
   relevantPassages, faqScore, keywordsOf,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
@@ -962,7 +963,13 @@ export class InboundPipelineService {
 
         callAi: async (node, nodeVars) => {
           const prompt = node.prompt ?? 'Answer the customer message helpfully.';
-          return this.callAi(prompt, nodeVars, node.model, node.temperature);
+          return this.callAi(prompt, nodeVars, node.model, node.temperature, {
+            tenantId:       conversation.tenantId,
+            businessId:     conversation.businessId,
+            conversationId: conversation.id,
+            flowId:         flow.id,
+            purpose:        'FLOW_AI',
+          });
         },
 
         // Graded here rather than after the run, so the score is in the variables by the
@@ -1127,6 +1134,14 @@ export class InboundPipelineService {
             data:       { conversationId: conversation.id, flowId: flow.id },
           });
         },
+
+        checkAnswer: (ask) =>
+          this.checkAnswerWithAi(ask, {
+            tenantId:       conversation.tenantId,
+            businessId:     conversation.businessId,
+            conversationId: conversation.id,
+            flowId:         flow.id,
+          }),
       },
     });
 
@@ -1369,6 +1384,12 @@ export class InboundPipelineService {
       cfg.aiModel ?? undefined,
       cfg.aiTemperature ?? undefined,
       cfg.aiMaxTokens ?? undefined,
+      {
+        tenantId:       conversation.tenantId,
+        businessId:     conversation.businessId,
+        conversationId: conversation.id,
+        purpose:        'AUTO_REPLY',
+      },
     );
     if (!reply?.trim()) return;
 
@@ -1565,6 +1586,7 @@ export class InboundPipelineService {
     model?:        string,
     temperature?:  number | null,
     maxTokens?:    number | null,
+    meter?:        Parameters<typeof recordAiUsage>[1],
   ): Promise<string | null> {
     // Provider selection, model rules and failure handling all live in LlmService, which
     // lead qualification uses as well. Keeping two copies meant the next provider change
@@ -1572,8 +1594,68 @@ export class InboundPipelineService {
     this.logger.log(`generateReply model=${model ?? 'default'} msgs=${history.length}`);
     return this.llm.complete(
       [{ role: 'system', content: systemPrompt }, ...history],
-      { model, temperature, maxTokens },
+      {
+        model, temperature, maxTokens,
+        ...(meter ? { onUsage: recordAiUsage(this.prisma, meter) } : {}),
+      },
     );
+  }
+
+  /**
+   * Does this answer answer the question?
+   *
+   * Asked of the model as a yes/no with a line to send back, not as a free conversation:
+   * the customer is mid-form and the only two useful outcomes are "accepted" and "here is
+   * what to send instead". Kept deliberately generous — a form taken over WhatsApp
+   * collects short, misspelled, Hinglish and mixed-script answers, and bouncing a real
+   * answer is far worse than letting an odd one through.
+   *
+   * Returns null on anything unexpected, which means the answer is accepted. A model
+   * that is slow, unreachable or confused must never be what stops a customer answering.
+   */
+  private async checkAnswerWithAi(
+    ask: { question: string; expect?: string; answer: string },
+    ctx: { tenantId: string; businessId: string; conversationId: string; flowId: string },
+  ): Promise<string | null> {
+    const answer = (ask.answer ?? '').trim();
+    if (!answer) return null;
+
+    const verdict = await this.llm.completeJson<{ ok?: boolean; say?: string }>(
+      [
+        {
+          role: 'system',
+          content: [
+            'You check one answer in a short form a customer is filling in over WhatsApp.',
+            'Be generous. Accept short, misspelled, lower-case, Hinglish and mixed-script',
+            'answers, and accept anything that plausibly answers the question. Reject only',
+            'what clearly is not an answer at all — filler, a question back, or a value of',
+            'the wrong kind entirely.',
+            '',
+            'Reply with JSON only:',
+            '{"ok": true}  — the answer stands.',
+            '{"ok": false, "say": "<one short line>"} — ask them again. Write "say" in the',
+            'same language and script the customer used, politely, and name what you need.',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: [
+            `Question: ${ask.question || '(not given)'}`,
+            ask.expect ? `A good answer is: ${ask.expect}` : null,
+            `Customer answered: ${answer}`,
+          ].filter(Boolean).join('\n'),
+        },
+      ],
+      {
+        maxTokens: 120,
+        temperature: 0,
+        onUsage: recordAiUsage(this.prisma, { ...ctx, purpose: 'ANSWER_CHECK' }),
+      },
+    );
+
+    if (!verdict || verdict.ok !== false) return null;
+    const say = (verdict.say ?? '').trim();
+    return say || 'Sorry, that does not look right. Could you send it again?';
   }
 
   private async callAi(
@@ -1581,6 +1663,7 @@ export class InboundPipelineService {
     vars:        FlowVariables,
     model?:      string,
     temperature?: number,
+    meter?:      Parameters<typeof recordAiUsage>[1],
   ): Promise<string> {
     const rendered = prompt.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? '');
     const reply = await this.generateReply(
@@ -1588,6 +1671,8 @@ export class InboundPipelineService {
       'You are a helpful assistant.',
       model,
       temperature,
+      undefined,
+      meter,
     );
     return reply ?? '';
   }

@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '@lib/prisma';
 import {
   TenantScope, MessageEventsService, docTypeOf, extractFileText, extractUrlText,
-  validateFlowDocument, assertOutboundUrl,
+  validateFlowDocument, assertOutboundUrl, flowConflicts,
 } from '@lib/common';
 import { AiService } from '../ai/ai.service';
 
@@ -666,6 +666,21 @@ export class KnowledgeService {
     const where: any = { tenantId: scope.tenantId, businessId: scope.businessId };
     if (opts.active !== undefined) where.isActive = opts.active;
     return this.prisma.chatbotFlow.findMany({ where, orderBy: { createdAt: 'desc' } });
+  }
+
+  /**
+   * Live flows that get in each other's way.
+   *
+   * Only one flow runs per inbound message, so two listening for the same word means one
+   * of them silently never fires — and two that each open an enquiry is how one customer
+   * ends up with several. Neither was visible anywhere until it had already happened.
+   */
+  async flowConflicts(scope: TenantScope) {
+    const flows = await this.prisma.chatbotFlow.findMany({
+      where:  { tenantId: scope.tenantId, businessId: scope.businessId },
+      select: { id: true, name: true, isActive: true, trigger: true, keywords: true, nodes: true },
+    });
+    return { conflicts: flowConflicts(flows) };
   }
 
   async getFlow(scope: TenantScope, id: string) {

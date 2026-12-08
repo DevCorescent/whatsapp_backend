@@ -59,6 +59,17 @@ export interface StartNodeData {
    * answered by the rest of the pipeline instead.
    */
   skipWithOpenLead?: boolean;
+  /**
+   * Have the assistant read every answer in this flow and judge whether it answers the
+   * question, not merely whether it is the right shape.
+   *
+   * The flow's own root is where this belongs: a step-by-step author wants to turn the
+   * check on once for the whole enquiry, not tick it on a dozen questions and forget the
+   * thirteenth. A single step can still override it either way.
+   *
+   * It costs one small model call per customer reply, so it is off until asked for.
+   */
+  aiCheckAll?: boolean;
   /** Minutes of quiet before the same customer may start this flow again. */
   rerunAfterMinutes?: number;
   /**
@@ -80,12 +91,29 @@ export interface MessageNodeData {
 
 export type QuestionValidation = "none" | "text" | "number" | "email" | "phone";
 
+/** Whether the assistant checks an answer: following the flow, always, or never. */
+export type AiAnswerCheck = "inherit" | "on" | "off";
+
 export interface QuestionNodeData {
   label?: string;
   question?: string;
   /** Variable the answer is stored under, referenced later as {{variable}}. */
   variable?: string;
   validation?: QuestionValidation;
+  /**
+   * Whether the assistant checks that the answer actually answers the question.
+   *
+   * `validation` only knows shapes — a number, an email, a phone. It cannot tell that
+   * "Maharashtra" is a state and "kuch bhi" is not, which is exactly how a flow collects
+   * a field full of nonsense and nobody notices until the export. "inherit" follows the
+   * flow's own setting on the Start step.
+   */
+  aiCheck?: AiAnswerCheck;
+  /**
+   * What a good answer looks like, in plain words — "an Indian state", "a NEET score out
+   * of 720". Optional: without it the question's own wording is the only context.
+   */
+  aiExpect?: string;
 }
 
 // ─── Menu (IVR) ───────────────────────────────────────────────────────────────

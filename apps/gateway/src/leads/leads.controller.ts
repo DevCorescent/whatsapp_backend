@@ -73,6 +73,14 @@ export class LeadsController {
 
   // ── AI qualification ───────────────────────────────────────────────────────
 
+  // Declared before leads/:id, which would otherwise swallow it — the same trap that
+  // took out templates/library.
+  @Get('leads/ai-spend')
+  @ApiOperation({ summary: 'What the model has cost, and what that is per enquiry' })
+  aiSpend(@CurrentTenant() scope: TenantScope, @Query('days') days?: string) {
+    return this.svc.aiSpend(scope, days ? Number(days) : undefined);
+  }
+
   @Get('leads/qualification')
   @ApiOperation({ summary: 'How the model is set to judge conversations' })
   qualificationConfig(@CurrentTenant() scope: TenantScope) {

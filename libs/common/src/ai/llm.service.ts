@@ -6,10 +6,26 @@ export interface LlmMessage {
   content: string;
 }
 
+/** What one call cost, as the provider reported it. */
+export interface LlmUsage {
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface LlmOptions {
   model?: string | null;
   temperature?: number | null;
   maxTokens?: number | null;
+  /**
+   * Called with the token count the provider returned.
+   *
+   * A callback rather than a wider return type: every caller wants the reply and only
+   * some want the meter reading, and the ones that do must not be able to fail the reply
+   * by mishandling it.
+   */
+  onUsage?: (usage: LlmUsage) => void;
 }
 
 /**
@@ -80,6 +96,22 @@ export class LlmService {
         return null;
       }
       const json: any = await res.json();
+      if (opts.onUsage) {
+        const u = json?.usage ?? {};
+        const prompt     = Number(u.prompt_tokens ?? 0) || 0;
+        const completion = Number(u.completion_tokens ?? 0) || 0;
+        try {
+          opts.onUsage({
+            model: json?.model ?? model,
+            promptTokens: prompt,
+            completionTokens: completion,
+            totalTokens: Number(u.total_tokens ?? 0) || prompt + completion,
+          });
+        } catch (err) {
+          // Metering must never cost us a reply we already paid for.
+          this.logger.warn(`Usage callback threw: ${(err as Error).message}`);
+        }
+      }
       return json?.choices?.[0]?.message?.content ?? null;
     } catch (err) {
       this.logger.error(`Could not reach the model: ${(err as Error).message}`);

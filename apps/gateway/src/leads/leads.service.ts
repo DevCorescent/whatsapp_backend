@@ -3,7 +3,7 @@ import { PrismaService } from '@lib/prisma';
 import { InboundPipelineService } from '../../../../apps/messaging/src/webhook/inbound-pipeline.service';
 import {
   TenantScope, LeadQualificationService, CRITERIA, DEFAULT_WEIGHTS, scoreLabelFor,
-  normalizePhone,
+  normalizePhone, estimateRupees,
 } from '@lib/common';
 import {
   buildLeadWhere, leadOrderBy, leadsToCsv,
@@ -111,6 +111,56 @@ export class LeadsService {
         value:    stats._sum.value ?? 0,
         avgScore: Math.round(stats._avg.score ?? 0),
       },
+    };
+  }
+
+  /**
+   * AI spend for a period, and what it comes to per enquiry.
+   *
+   * Per-lead attribution is honest for one lead and misleading as an average — the same
+   * chat can produce one enquiry over thirty messages — so the average here is the plain
+   * one a business would work out by hand: everything the model cost, over the number of
+   * enquiries opened in the same window.
+   */
+  async aiSpend(scope: TenantScope, days = 30) {
+    const since = new Date(Date.now() - Math.max(1, Math.min(365, days)) * 86_400_000);
+
+    const [rows, leads] = await Promise.all([
+      this.prisma.aiUsage.findMany({
+        where:  { businessId: scope.businessId, createdAt: { gte: since } },
+        select: { purpose: true, model: true, totalTokens: true },
+      }),
+      this.prisma.lead.count({
+        where: { businessId: scope.businessId, createdAt: { gte: since } },
+      }),
+    ]);
+
+    const byPurpose: Record<string, { calls: number; tokens: number }> = {};
+    let tokens = 0;
+    let rupees = 0;
+    for (const r of rows) {
+      tokens += r.totalTokens;
+      rupees += estimateRupees(r.totalTokens, r.model);
+      const slot = byPurpose[r.purpose] ?? { calls: 0, tokens: 0 };
+      slot.calls  += 1;
+      slot.tokens += r.totalTokens;
+      byPurpose[r.purpose] = slot;
+    }
+
+    return {
+      days,
+      since,
+      calls:  rows.length,
+      tokens,
+      estimatedRupees: Math.round(rupees * 100) / 100,
+      leads,
+      perLead: leads > 0
+        ? {
+            tokens: Math.round(tokens / leads),
+            estimatedRupees: Math.round((rupees / leads) * 100) / 100,
+          }
+        : null,
+      byPurpose,
     };
   }
 
@@ -329,7 +379,54 @@ export class LeadsService {
       },
     });
     if (!lead) throw new NotFoundException('Lead not found');
-    return lead;
+    return { ...lead, ai: await this.aiSpendOnLead(lead) };
+  }
+
+  /**
+   * What the model cost on this enquiry.
+   *
+   * "How many tokens does a lead cost us" had no answer at all: AI was metered as one
+   * credit per request, and the token count the provider returns on every reply was
+   * discarded. Attribution is in two parts, because only one of them is exact — calls
+   * made with this lead in hand are stamped with its id, and the rest of the work on this
+   * customer's chat since the enquiry opened is counted beside it rather than hidden.
+   */
+  private async aiSpendOnLead(lead: { id: string; contactId: string; createdAt: Date }) {
+    const conversations = await this.prisma.conversation.findMany({
+      where:  { contactId: lead.contactId },
+      select: { id: true },
+    });
+
+    const rows = await this.prisma.aiUsage.findMany({
+      where: {
+        OR: [
+          { leadId: lead.id },
+          {
+            conversationId: { in: conversations.map((c) => c.id) },
+            createdAt:      { gte: lead.createdAt },
+          },
+        ],
+      },
+      select: { purpose: true, model: true, totalTokens: true },
+    });
+
+    const byPurpose: Record<string, number> = {};
+    let tokens = 0;
+    let rupees = 0;
+    for (const r of rows) {
+      tokens += r.totalTokens;
+      rupees += estimateRupees(r.totalTokens, r.model);
+      byPurpose[r.purpose] = (byPurpose[r.purpose] ?? 0) + r.totalTokens;
+    }
+
+    return {
+      calls: rows.length,
+      tokens,
+      // Labelled an estimate wherever it is shown: model prices move and differ by
+      // provider, so this is for sizing a cost, not for billing anybody.
+      estimatedRupees: Math.round(rupees * 100) / 100,
+      byPurpose,
+    };
   }
 
   async updateLead(

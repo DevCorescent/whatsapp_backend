@@ -16,6 +16,7 @@ import type {
   QuestionNodeData,
   TemplateNodeData,
   SetVariableNodeData,
+  StartNodeData,
 } from "./types";
 import {
   matchMenuReply,
@@ -79,6 +80,17 @@ export interface EngineExecutors {
   setLeadStage?: (node: LeadStageNodeData) => Promise<void>;
   /** Tell someone on the team about this conversation. */
   notifyTeam?: (node: NotifyNodeData, vars: FlowVariables) => Promise<void>;
+  /**
+   * Judge whether an answer answers the question.
+   *
+   * Returns null when it does, or one short line to send the customer when it does not —
+   * written in their words, not ours, because it is what they will read next.
+   */
+  checkAnswer?: (ask: {
+    question: string;
+    expect?: string;
+    answer: string;
+  }) => Promise<string | null>;
 }
 
 interface AiPrompt {
@@ -212,6 +224,20 @@ export function questionComplaint(expect: string | undefined, input: string): st
   }
 }
 
+/**
+ * Whether the assistant checks this question's answer.
+ *
+ * The step decides for itself when it says so; otherwise the flow's own root decides for
+ * everything, which is the point of putting the setting there.
+ */
+function aiChecksThisQuestion(doc: FlowDocument, q: QuestionNodeData): boolean {
+  const mode = q.aiCheck ?? "inherit";
+  if (mode === "on") return true;
+  if (mode === "off") return false;
+  const start = doc.nodes.find((n) => n.type === "start");
+  return Boolean((start?.data as StartNodeData | undefined)?.aiCheckAll);
+}
+
 function findStart(doc: FlowDocument): FlowNode | undefined {
   return doc.nodes.find((n) => n.type === "start");
 }
@@ -285,7 +311,26 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
     // number took "next week". The answers are what the export is for, and an export full
     // of non-answers is worth nothing — so a reply that is not what was asked for is
     // refused and the question is put again, rather than filed and forgotten.
-    const complaint = questionComplaint(q.validation, opts.input);
+    let complaint = questionComplaint(q.validation, opts.input);
+
+    // The shape check only knows shapes. It cannot tell that "Maharashtra" is a state and
+    // "kuch bhi" is not, which is how a flow fills a field with nonsense that nobody
+    // notices until the export. When the author asks for it, the assistant reads the
+    // answer and says — in the customer's own words — what to send instead.
+    if (!complaint && aiChecksThisQuestion(doc, q) && opts.executors?.checkAnswer) {
+      try {
+        complaint = await opts.executors.checkAnswer({
+          question: q.question ?? q.label ?? "",
+          expect:   q.aiExpect,
+          answer:   opts.input,
+        });
+      } catch {
+        // A model that cannot be reached must not block a customer from answering. The
+        // answer is taken as given, which is the behaviour before the check existed.
+        complaint = null;
+      }
+    }
+
     if (complaint) {
       // Refusing an answer and asking again is right once or twice. Doing it without a
       // limit is the same trap the menu had: a customer who cannot give what the step

@@ -51,6 +51,13 @@ export class ChatbotController {
     return this.knowledge.createFlow(scope, body);
   }
 
+  // Before flows/:id, which would otherwise match "conflicts" as an id.
+  @Get('flows/conflicts')
+  @ApiOperation({ summary: "Live flows that get in each other's way" })
+  flowConflicts(@CurrentTenant() scope: TenantScope) {
+    return this.knowledge.flowConflicts(scope);
+  }
+
   @Post('flows/:id/duplicate')
   duplicateFlow(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
     return this.knowledge.duplicateFlow(scope, id);

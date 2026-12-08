@@ -1,0 +1,87 @@
+import type { LlmUsage } from './llm.service';
+
+/**
+ * Where a model call came from, so a bill can be read back by cause.
+ *
+ * ANSWER_CHECK is the cheap, frequent one: a few dozen tokens per customer reply, which
+ * adds up differently from one long auto-reply and is worth telling apart.
+ */
+export type AiPurpose = 'AUTO_REPLY' | 'FLOW_AI' | 'ANSWER_CHECK' | 'QUALIFY' | 'MANUAL';
+
+export interface AiUsageContext {
+  tenantId: string;
+  businessId: string;
+  purpose: AiPurpose;
+  conversationId?: string | null;
+  leadId?: string | null;
+  flowId?: string | null;
+}
+
+/** The slice of Prisma this needs, so callers are not forced to pass the whole client. */
+export interface AiUsageWriter {
+  aiUsage: { create(args: { data: Record<string, unknown> }): Promise<unknown> };
+}
+
+/**
+ * An `onUsage` callback that files the reading against a tenant.
+ *
+ * Returns void and swallows its own failures on purpose. This is a meter attached to work
+ * already done and paid for; a write that fails must not turn a delivered reply into an
+ * error, and must not be awaited in the path the customer is waiting on.
+ *
+ * ```ts
+ * await this.llm.complete(messages, {
+ *   onUsage: recordAiUsage(this.prisma, { tenantId, businessId, purpose: 'AUTO_REPLY' }),
+ * });
+ * ```
+ */
+export function recordAiUsage(
+  prisma: AiUsageWriter,
+  ctx: AiUsageContext,
+): (usage: LlmUsage) => void {
+  return (usage) => {
+    void prisma.aiUsage
+      .create({
+        data: {
+          tenantId:         ctx.tenantId,
+          businessId:       ctx.businessId,
+          purpose:          ctx.purpose,
+          model:            usage.model,
+          promptTokens:     usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          totalTokens:      usage.totalTokens,
+          conversationId:   ctx.conversationId ?? null,
+          leadId:           ctx.leadId ?? null,
+          flowId:           ctx.flowId ?? null,
+        },
+      })
+      .catch(() => undefined);
+  };
+}
+
+/**
+ * What a thousand tokens costs, in paise, per model family.
+ *
+ * Prices move and differ by provider, so this is a stated estimate rather than a billing
+ * source of truth — every figure built on it is labelled as an estimate in the UI. One
+ * blended rate per family, because the split between prompt and completion tokens on this
+ * workload is dominated by the prompt.
+ */
+const PAISE_PER_1K: { match: RegExp; paise: number }[] = [
+  { match: /gpt-4o-mini|4o-mini/i,       paise: 12 },
+  { match: /gpt-4o|gpt-4\.1/i,           paise: 210 },
+  { match: /claude.*haiku/i,             paise: 25 },
+  { match: /claude.*sonnet/i,            paise: 250 },
+  { match: /llama.*70b|llama-3\.3/i,     paise: 7 },
+  { match: /llama.*8b|gemma|mistral/i,   paise: 3 },
+];
+
+/** A blended fallback for a model nobody has priced yet. */
+const DEFAULT_PAISE_PER_1K = 10;
+
+/** Estimated rupees for a token count on a given model. */
+export function estimateRupees(totalTokens: number, model: string): number {
+  const row = PAISE_PER_1K.find((r) => r.match.test(model));
+  const paise = (row?.paise ?? DEFAULT_PAISE_PER_1K) * (totalTokens / 1000);
+  return paise / 100;
+}
