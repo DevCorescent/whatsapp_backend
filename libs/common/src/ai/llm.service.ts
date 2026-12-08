@@ -64,17 +64,43 @@ export class LlmService {
   }
 
   async complete(messages: LlmMessage[], opts: LlmOptions = {}): Promise<string | null> {
+    // Only OpenRouter accepts a caller-chosen model, and only a namespaced one.
+    const openRouterKey = this.cfg.get<string>('OPENROUTER_API_KEY', '');
+    const chosen = openRouterKey && opts.model?.includes('/') ? opts.model : null;
+
+    const first = await this.callProvider(messages, opts, chosen ?? this.defaultModel());
+    if (first.ok || !chosen) return first.text;
+
+    // The workspace's chosen model no longer exists, or the provider refuses it.
+    //
+    // A model is a setting somebody picked months ago from a list we gave them, and
+    // providers retire models without warning: one workspace had
+    // anthropic/claude-3.5-sonnet selected, it was withdrawn, and from that moment every
+    // customer who wrote in got silence — the reply failed, nothing was sent, and nothing
+    // on any screen said why. Falling back to the workspace default keeps the business
+    // answering while somebody fixes the setting.
+    this.logger.error(
+      `Model ${chosen} is unusable (${first.status}) — falling back to ${this.defaultModel()}. ` +
+      `Change the model in AI settings.`,
+    );
+    const retry = await this.callProvider(messages, opts, this.defaultModel());
+    return retry.text;
+  }
+
+  /** One attempt at one model. Never throws; reports whether it worked. */
+  private async callProvider(
+    messages: LlmMessage[],
+    opts: LlmOptions,
+    model: string,
+  ): Promise<{ ok: boolean; status: number; text: string | null }> {
     const openRouterKey = this.cfg.get<string>('OPENROUTER_API_KEY', '');
     const groqKey = this.cfg.get<string>('GROQ_API_KEY', '');
     const apiKey = openRouterKey || groqKey;
-    if (!apiKey) return null;
+    if (!apiKey) return { ok: false, status: 0, text: null };
 
     const endpoint = openRouterKey
       ? 'https://openrouter.ai/api/v1/chat/completions'
       : 'https://api.groq.com/openai/v1/chat/completions';
-
-    // Only OpenRouter accepts a caller-chosen model, and only a namespaced one.
-    const model = openRouterKey && opts.model?.includes('/') ? opts.model : this.defaultModel();
 
     try {
       const res = await fetch(endpoint, {
@@ -93,7 +119,7 @@ export class LlmService {
       });
       if (!res.ok) {
         this.logger.error(`Model ${model} returned ${res.status}: ${(await res.text()).slice(0, 300)}`);
-        return null;
+        return { ok: false, status: res.status, text: null };
       }
       const json: any = await res.json();
       if (opts.onUsage) {
@@ -112,10 +138,10 @@ export class LlmService {
           this.logger.warn(`Usage callback threw: ${(err as Error).message}`);
         }
       }
-      return json?.choices?.[0]?.message?.content ?? null;
+      return { ok: true, status: res.status, text: json?.choices?.[0]?.message?.content ?? null };
     } catch (err) {
       this.logger.error(`Could not reach the model: ${(err as Error).message}`);
-      return null;
+      return { ok: false, status: 0, text: null };
     }
   }
 

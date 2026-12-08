@@ -64,7 +64,8 @@ export function recordAiUsage(
  *
  * Blended per family — the prompt dominates this workload, so one rate per family is
  * closer than it looks — and rounded up from published list prices at roughly ₹88 to the
- * dollar. Prices move and differ by provider, so this is a stated estimate rather than a
+ * dollar, read off the provider's own model list rather than from memory. Prices move and
+ * differ by provider, so this is a stated estimate rather than a
  * billing source of truth, and every figure built on it is labelled as an estimate where
  * it is shown. Rounded up rather than down on purpose: a cost that turns out lower than
  * quoted is a pleasant surprise, and the reverse is not.
@@ -72,11 +73,18 @@ export function recordAiUsage(
  * Change these here; nothing else holds a price.
  */
 const PAISE_PER_1K: { match: RegExp; paise: number }[] = [
+  // Most specific first: a Haiku generation can be ten times cheaper than the one
+  // before it, so matching the family alone would be wrong by an order of magnitude.
+  { match: /claude-haiku-5/i,            paise: 2 },
+  { match: /claude.*haiku/i,             paise: 20 },
+  { match: /claude-sonnet-5/i,           paise: 40 },
+  { match: /claude.*sonnet/i,            paise: 55 },
+  { match: /claude.*opus/i,              paise: 90 },
   { match: /gpt-4o-mini|4o-mini/i,       paise: 3 },
-  { match: /gpt-4o|gpt-4\.1/i,           paise: 40 },
-  { match: /claude.*haiku/i,             paise: 15 },
-  { match: /claude.*sonnet/i,            paise: 50 },
-  { match: /llama.*70b|llama-3\.3/i,     paise: 2 },
+  { match: /gpt-4o|gpt-4\.1|gpt-5/i,     paise: 40 },
+  { match: /gemini.*flash/i,             paise: 2 },
+  { match: /gemini/i,                    paise: 15 },
+  { match: /llama.*70b|llama-3\.3/i,     paise: 6 },
   { match: /llama.*8b|gemma|mistral/i,   paise: 1 },
 ];
 
