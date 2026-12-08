@@ -227,6 +227,13 @@ export class InboundPipelineService {
       // What the account has left to spend. The message still lands in the inbox for a
       // person either way — running out of tokens stops the bot, not the business.
       const budget = await aiTokenBudget(this.prisma, opts.tenantId, conversation.id);
+      // A cap that cannot be read is let through, but never quietly: it would otherwise
+      // look like it was working.
+      if (budget.error) {
+        this.logger.error(`Could not read the AI token budget (${budget.error}) — allowing the reply`);
+      } else {
+        this.logger.log(`AI budget: ${budget.how} conv=${opts.conversationId}`);
+      }
       if (!budget.allowed) {
         this.logger.warn(`AutoReply skipped — ${budget.reason} conv=${opts.conversationId}`);
         return;

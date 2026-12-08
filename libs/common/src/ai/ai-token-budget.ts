@@ -12,9 +12,11 @@
  *   2. the plan's period limit, plus any tokens granted on top
  *   3. the plan's per-conversation ceiling
  *
- * Fails open. A budget lookup that throws must not silence a business's assistant — being
- * unable to read a limit is our problem, and the bill is visible on the leads screen
- * either way.
+ * Fails open, and says so. A budget lookup that throws must not silence a business's
+ * assistant — being unable to read a limit is our problem, not theirs. But failing open
+ * *silently* is worse than having no cap at all, because the cap then looks like it is
+ * working and nobody finds out until the bill: so the verdict carries the error and the
+ * caller logs it.
  */
 
 export interface AiTokenBudgetReader {
@@ -30,6 +32,10 @@ export interface AiTokenVerdict {
   reason?: string;
   /** What is left in the period, or null when the account is unlimited. */
   remaining: number | null;
+  /** Set when the limit could not be read, so the "allowed" above is a guess. */
+  error?: string;
+  /** How the verdict was reached, for the log when something looks wrong. */
+  how?: string;
 }
 
 const UNLIMITED: AiTokenVerdict = { allowed: true, remaining: null };
@@ -52,8 +58,8 @@ export async function aiTokenBudget(
     });
 
     // No subscription row at all is not a reason to stop answering customers.
-    if (!sub) return UNLIMITED;
-    if (sub.aiTokensUnlimited) return UNLIMITED;
+    if (!sub) return { ...UNLIMITED, how: 'no subscription row' };
+    if (sub.aiTokensUnlimited) return { ...UNLIMITED, how: 'account set to unlimited' };
 
     const limit = sub.plan?.aiTokenLimit ?? 0;
     const perChat = sub.plan?.aiTokensPerChat ?? 0;
@@ -94,8 +100,12 @@ export async function aiTokenBudget(
       }
     }
 
-    return { allowed: true, remaining };
-  } catch {
-    return UNLIMITED;
+    return {
+      allowed: true,
+      remaining,
+      how: `limit=${limit} perChat=${perChat} used=${sub.aiTokensUsed} granted=${sub.aiTokensGranted}`,
+    };
+  } catch (err) {
+    return { ...UNLIMITED, error: (err as Error)?.message ?? String(err) };
   }
 }
