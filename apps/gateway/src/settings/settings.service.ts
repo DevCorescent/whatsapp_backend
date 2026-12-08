@@ -334,6 +334,14 @@ export class SettingsService {
     if (data.aiMaxTokens     !== undefined) bizData.aiMaxTokens     = data.aiMaxTokens;
     if (data.aiMemoryMinutes !== undefined) bizData.aiMemoryMinutes = Math.max(0, Math.trunc(data.aiMemoryMinutes));
     if (data.offHoursMessage !== undefined) bizData.offHoursMessage = data.offHoursMessage;
+    // Picking a model is how somebody fixes a broken one, so saving one clears the
+    // warning. Without this, choosing "Workspace default" — which is exactly what the
+    // banner tells them to do — left the red banner up for ever, because the default
+    // model is not a chosen model and so nothing ever reports on it.
+    if (data.aiModel !== undefined) {
+      bizData.aiModelError = null;
+      bizData.aiModelErrorAt = null;
+    }
     if (data.aiOffHoursOnly  !== undefined) bizData.aiOffHoursOnly  = data.aiOffHoursOnly;
     // An unrecognised trigger would quietly stop the assistant answering anybody, so an
     // unknown value falls back to the one that answers everything.
