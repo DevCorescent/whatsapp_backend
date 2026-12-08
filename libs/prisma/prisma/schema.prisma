@@ -1581,7 +1581,7 @@ model Subscription {
   /// Not reset by a renewal: somebody who paid for a thousand replies has a thousand
   /// replies, not a thousand replies before Tuesday.
   aiCreditsExtra     Int                @default(0)
-  /// AI tokens spent in the period named by aiCreditsPeriodStart.
+  /// AI tokens spent in the period that currentPeriodStart opens.
   aiTokensUsed       Int                @default(0)
   /// Tokens a super-admin handed over for nothing, spent once the plan's own
   /// allowance runs out. Not cleared by a renewal: a gift is a gift.

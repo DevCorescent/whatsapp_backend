@@ -52,7 +52,6 @@ export async function aiTokenBudget(
         aiTokensUsed: true,
         aiTokensGranted: true,
         aiTokensUnlimited: true,
-        aiCreditsPeriodStart: true,
         plan: { select: { aiTokenLimit: true, aiTokensPerChat: true } },
       },
     });
