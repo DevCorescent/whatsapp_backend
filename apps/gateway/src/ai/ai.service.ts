@@ -506,8 +506,12 @@ export class AiService {
    * of one, which at roughly 2 paise per thousand tokens is not the constraint.
    */
   async generateFaqs(content: string, docName: string, model?: string | null): Promise<any[]> {
-    const sections = sampleSections(content);
-    const perSection = Math.max(2, Math.ceil(12 / sections.length));
+    // Twelve sections of a long document, three questions from each: a 148,000-character
+    // brochure has far more than twelve questions in it, and the duplicates fall out
+    // afterwards. Twelve small calls cost about a third of a rupee, which is not the
+    // constraint on how good this is.
+    const sections = sampleSections(content, { sections: 12 });
+    const perSection = sections.length >= 6 ? 3 : 5;
 
     const sys = `You are a knowledge base assistant building an FAQ for customers of a business.
 Given one section of a longer document, write up to ${perSection} questions a real customer would ask, each with a complete answer taken from the section.
@@ -661,7 +665,7 @@ Return ONLY a JSON array: [{"question":"...","answer":"...","category":"General"
  */
 export function sampleSections(
   content: string,
-  { sections = 8, chars = 5000 }: { sections?: number; chars?: number } = {},
+  { sections = 12, chars = 5000 }: { sections?: number; chars?: number } = {},
 ): string[] {
   const text = (content ?? '').trim();
   if (!text) return [];
