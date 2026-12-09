@@ -284,6 +284,26 @@ export class KnowledgeService {
 
   // ── FAQ state (stored in doc.metadata) ─────────────────────────────────────
 
+  /**
+   * The model this workspace chose, if it chose one.
+   *
+   * Knowledge-base work always used the deployment default, so picking a better model on
+   * the AI settings screen changed the chat replies and left FAQ generation exactly as it
+   * was — which is a confusing thing to be sold.
+   */
+  private async chosenModel(scope: TenantScope): Promise<string | null> {
+    const [tenant, business] = await Promise.all([
+      this.prisma.tenantSettings.findUnique({
+        where: { tenantId: scope.tenantId }, select: { aiModel: true },
+      }).catch(() => null),
+      this.prisma.business.findUnique({
+        where: { id: scope.businessId }, select: { aiModel: true },
+      }).catch(() => null),
+    ]);
+    const chosen = tenant?.aiModel || business?.aiModel || '';
+    return chosen.includes('/') ? chosen : null;
+  }
+
   async getFaqState(scope: TenantScope, docId: string) {
     const doc  = await this.getDoc(scope, docId);
     const meta = (doc.metadata ?? {}) as Record<string, any>;
@@ -322,7 +342,7 @@ export class KnowledgeService {
       await this.guardAiAccess(scope);
       const questions = await this.ai.proposeQuestions(
         [{ name: doc.name, content: doc.content }],
-        { count: opts.count, existing: opts.existing, style: opts.style },
+        { count: opts.count, existing: opts.existing, style: opts.style, model: await this.chosenModel(scope) },
       );
       await this.chargeAiCredit(scope);
       // Not written to the document: these are a proposal, and the editor persists them
@@ -340,10 +360,11 @@ export class KnowledgeService {
     }
 
     await this.guardAiAccess(scope);
-    const faqs = await this.ai.generateFaqs(doc.content, doc.name);
+    const faqs = await this.ai.generateFaqs(doc.content, doc.name, await this.chosenModel(scope));
     await this.chargeAiCredit(scope);
     const generatedAt = new Date().toISOString();
-    const truncated = (doc.content?.length ?? 0) > 4000;
+    // Nothing is cut off any more: the document is read in sections from end to end.
+    const truncated = false;
     await this.prisma.knowledgeDoc.update({
       where: { id: docId },
       data:  {
@@ -417,7 +438,9 @@ export class KnowledgeService {
 
     await this.guardAiAccess(scope);
     const faq    = faqs[index];
-    const answer = await this.ai.answerQuestion(faq.question, doc.content, style ?? meta.faqStyle);
+    const answer = await this.ai.answerQuestion(
+      faq.question, doc.content, style ?? meta.faqStyle, await this.chosenModel(scope),
+    );
     await this.chargeAiCredit(scope);
     faqs[index]  = { ...faq, answer };
 
@@ -555,13 +578,17 @@ export class KnowledgeService {
     const combined = docs
       .map((d) => d.content ?? '')
       .filter(Boolean)
-      .join('\n\n---\n\n')
-      .slice(0, 6000);
+      // Not cut to 6,000 characters any more. answerQuestion picks the passages that
+      // actually bear on the question; handing it the opening of the first document
+      // and nothing else is how a question got answered from a title page.
+      .join('\n\n---\n\n');
 
     if (!combined) throw new BadRequestException('No content found in set documents');
 
     await this.guardAiAccess(scope);
-    const answer = await this.ai.answerQuestion(faq.question, combined, style ?? (set.style as any));
+    const answer = await this.ai.answerQuestion(
+      faq.question, combined, style ?? (set.style as any), await this.chosenModel(scope),
+    );
     await this.chargeAiCredit(scope);
     faqs[index]  = { ...faq, answer, source: docIds[0] ?? null };
 

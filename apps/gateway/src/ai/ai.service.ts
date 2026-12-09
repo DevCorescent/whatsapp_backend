@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { ConfigService } from '@nestjs/config';
 import { Response } from 'express';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope, LeadQualificationService } from '@lib/common';
+import { TenantScope, LeadQualificationService, relevantPassages } from '@lib/common';
 
 /** The answer-style panel on the FAQ screen, as the model is told about it. */
 export interface FaqAnswerStyle {
@@ -40,7 +40,7 @@ export class AiService {
   async callAi(
     systemPrompt: string,
     userPrompt: string,
-    opts: { temperature?: number; json?: boolean } = {},
+    opts: { temperature?: number; json?: boolean; model?: string | null } = {},
   ): Promise<string | null> {
     if (this.openRouterKey) {
       return this.callOpenRouter(systemPrompt, userPrompt, opts);
@@ -54,7 +54,7 @@ export class AiService {
   private async callOpenRouter(
     systemPrompt: string,
     userPrompt: string,
-    opts: { temperature?: number; json?: boolean } = {},
+    opts: { temperature?: number; json?: boolean; model?: string | null } = {},
   ): Promise<string | null> {
     try {
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -66,7 +66,11 @@ export class AiService {
           'X-Title':       'Waboxa',
         },
         body: JSON.stringify({
-          model:       this.aiModel,
+          // The workspace's own choice when it made one. Knowledge-base work used the
+          // deployment default whatever the account had picked, so choosing a better
+          // model on the AI settings screen changed the chat replies and left FAQ
+          // generation exactly as it was.
+          model:       opts.model?.includes('/') ? opts.model : this.aiModel,
           temperature: opts.temperature ?? 0.3,
           ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
           messages: [
@@ -488,19 +492,49 @@ export class AiService {
 
   // ── FAQ / Knowledge AI helpers (used by KnowledgeService) ──────────────────
 
-  async generateFaqs(content: string, docName: string): Promise<any[]> {
-    const sys = `You are a knowledge base assistant. Given the following document, generate 5-10 frequently asked questions with answers. Return ONLY a JSON array:
-[{"question":"...","answer":"...","category":"General"}]`;
+  /**
+   * FAQs drawn from the whole document, not from its cover page.
+   *
+   * This read `content.slice(0, 4000)`. A 148,000-character admissions brochure is 3% of
+   * itself in four thousand characters, and those four thousand are the title page, the
+   * disclaimer and the table of contents — so the model was asked to write a customer FAQ
+   * about a contents page, and produced exactly that: questions with headings for
+   * answers. The author's complaint, in their words, was "bakwaas FAQs".
+   *
+   * The document is instead cut into sections spread evenly from start to end, each one
+   * read in full, and a few questions taken from each. Costs several small calls instead
+   * of one, which at roughly 2 paise per thousand tokens is not the constraint.
+   */
+  async generateFaqs(content: string, docName: string, model?: string | null): Promise<any[]> {
+    const sections = sampleSections(content);
+    const perSection = Math.max(2, Math.ceil(12 / sections.length));
 
-    const raw = await this.callAi(sys, `Document: ${docName}\n\n${content.slice(0, 4000)}`, { temperature: 0.5 });
-    if (!raw) return [];
+    const sys = `You are a knowledge base assistant building an FAQ for customers of a business.
+Given one section of a longer document, write up to ${perSection} questions a real customer would ask, each with a complete answer taken from the section.
+Rules:
+- Only write a question the section actually answers. Fewer good ones beat filling a quota.
+- Never turn a heading, a contents entry, a disclaimer or a page number into a question.
+- The answer must be the actual information, not a pointer to where it is.
+- Skip the section entirely (return []) if it is a cover page, an index, or boilerplate.
+Return ONLY a JSON array: [{"question":"...","answer":"...","category":"General"}]`;
 
-    try {
-      const match = raw.match(/\[[\s\S]*\]/);
-      return match ? JSON.parse(match[0]) : [];
-    } catch {
-      return [];
-    }
+    const batches = await Promise.all(sections.map(async (section, i) => {
+      const raw = await this.callAi(
+        sys,
+        `Document: ${docName}\nSection ${i + 1} of ${sections.length}\n\n${section}`,
+        { temperature: 0.4, model },
+      );
+      if (!raw) return [];
+      try {
+        const match = raw.match(/\[[\s\S]*\]/);
+        const parsed = match ? JSON.parse(match[0]) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }));
+
+    return dedupeFaqs(batches.flat());
   }
 
   /**
@@ -531,11 +565,32 @@ export class AiService {
     return `${length} ${tone}${audience}${language}`;
   }
 
-  async answerQuestion(question: string, content: string, style?: FaqAnswerStyle): Promise<string> {
+  /**
+   * The answer to one question, found in the part of the document that answers it.
+   *
+   * This also read the first 4,000 characters, so a question whose answer sat on page
+   * forty was answered from the title page — confidently, and wrongly. The passages that
+   * mention the question's own words are pulled out instead, and the opening of the
+   * document is kept as well because that is where a document says what it is about.
+   */
+  async answerQuestion(
+    question: string,
+    content: string,
+    style?: FaqAnswerStyle,
+    model?: string | null,
+  ): Promise<string> {
     const sys = `You are a helpful assistant. Answer the question based ONLY on the provided content. `
+      + `If the content does not answer it, say so plainly rather than guessing. `
       + this.styleInstruction(style);
-    const prompt = `Content:\n${content.slice(0, 4000)}\n\nQuestion: ${question}`;
-    const raw = await this.callAi(sys, prompt, { temperature: 0.2 });
+
+    const found = relevantPassages(content, question, { windowChars: 1600, limit: 5 })
+      .map((p) => p.text);
+    const context = found.length
+      ? [content.slice(0, 1200), ...found].join('\n…\n')
+      : content.slice(0, 6000);
+
+    const prompt = `Content:\n${context}\n\nQuestion: ${question}`;
+    const raw = await this.callAi(sys, prompt, { temperature: 0.2, model });
     return raw ?? 'Unable to generate an answer.';
   }
 
@@ -549,7 +604,7 @@ export class AiService {
    */
   async proposeQuestions(
     docs: { name: string; content: string }[],
-    opts: { count?: number; existing?: string[]; style?: FaqAnswerStyle } = {},
+    opts: { count?: number; existing?: string[]; style?: FaqAnswerStyle; model?: string | null } = {},
   ): Promise<string[]> {
     const count = Math.min(10, Math.max(1, Math.trunc(opts.count ?? 5)));
     const existing = (opts.existing ?? []).map((q) => q.trim()).filter(Boolean);
@@ -562,10 +617,14 @@ export class AiService {
       + (opts.style?.language?.trim() ? `Write the questions in ${opts.style.language.trim()}. ` : '')
       + 'Return ONLY a JSON array of question strings: ["question 1", "question 2"]';
 
-    const context = docs.map((d) => `${d.name}:\n${d.content.slice(0, 1500)}`).join('\n\n---\n\n')
+    // 1,500 characters of a 148,000-character brochure is its title page, which is why
+    // "suggest a question" kept proposing the same handful about the cover.
+    const context = docs
+      .map((d) => `${d.name}:\n${sampleSections(d.content, { sections: 4, chars: 2500 }).join('\n…\n')}`)
+      .join('\n\n---\n\n')
       + (existing.length ? `\n\n---\n\nALREADY ASKED:\n${existing.map((q) => `- ${q}`).join('\n')}` : '');
 
-    const raw = await this.callAi(sys, context, { temperature: 0.6 });
+    const raw = await this.callAi(sys, context, { temperature: 0.6, model: opts.model });
     if (!raw) return [];
     let proposed: unknown;
     try {
@@ -591,4 +650,51 @@ export class AiService {
     }
     return out;
   }
+}
+
+/**
+ * Sections spread evenly from the start of a document to its end.
+ *
+ * Not the first N characters: the first characters of a brochure are its cover, and a
+ * long document's substance is in the middle. Cut on paragraph boundaries where one is
+ * near, so a section does not begin mid-sentence.
+ */
+export function sampleSections(
+  content: string,
+  { sections = 8, chars = 5000 }: { sections?: number; chars?: number } = {},
+): string[] {
+  const text = (content ?? '').trim();
+  if (!text) return [];
+  if (text.length <= chars) return [text];
+
+  const count = Math.max(1, Math.min(sections, Math.ceil(text.length / chars)));
+  const stride = Math.floor((text.length - chars) / Math.max(1, count - 1)) || chars;
+
+  const out: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const from = Math.min(i * stride, text.length - chars);
+    const slice = text.slice(from, from + chars);
+    // Start at the next paragraph or sentence if one is close, so the model is not
+    // handed half a word.
+    const breakAt = from === 0 ? 0 : Math.max(slice.indexOf('\n\n'), slice.indexOf('. '));
+    out.push((breakAt > 0 && breakAt < 400 ? slice.slice(breakAt + 1) : slice).trim());
+  }
+  return out;
+}
+
+/** One question asked twice, however it is worded, is one question. */
+export function dedupeFaqs(faqs: any[], max = 20): any[] {
+  const seen = new Set<string>();
+  const out: any[] = [];
+  for (const f of faqs) {
+    const question = String(f?.question ?? '').trim();
+    const answer = String(f?.answer ?? '').trim();
+    if (!question || !answer) continue;
+    const key = question.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ question, answer, category: String(f?.category ?? 'General').trim() || 'General' });
+    if (out.length === max) break;
+  }
+  return out;
 }
