@@ -375,6 +375,10 @@ export class CampaignsService {
           headerMediaId,
           headerMediaUrl,
           ttlSeconds,
+          // A carousel's pictures are chosen when the campaign is built. Without these
+          // on the campaign, the worker sends the cards with no media and Meta refuses
+          // every recipient.
+          cardMedia: Array.isArray(data.cardMedia) ? data.cardMedia : null,
         } as any,
       },
     });
@@ -425,6 +429,15 @@ export class CampaignsService {
         urlSlots.forEach((buttonIndex, slot) => {
           const key = `url_${buttonIndex + 1}`;
           variables[key] = fields[key] ?? (urlButtonMapping as string[])[slot] ?? '';
+        });
+        // Carousel card text. The payload builder reads `card_<index>_<slot>`.
+        const cardVarMapping = Array.isArray(data.cardVarMapping)
+          ? (data.cardVarMapping as string[][])
+          : [];
+        cardVarMapping.forEach((vals, cardIndex) => {
+          (vals ?? []).forEach((val, i) => {
+            variables[`card_${cardIndex}_${i + 1}`] = val ?? '';
+          });
         });
         Object.assign(variables, fields);
 

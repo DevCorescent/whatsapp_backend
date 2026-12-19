@@ -18,14 +18,28 @@ function plainCatalogueError(err: { code?: number; message?: string } | null | u
     case 10:
     case 100:
     case 200:
-      return 'Waboxa cannot read your product list yet — our WhatsApp app is still waiting on ' +
-             'catalogue permission from Meta. Your catalogue itself is fine: customers can already ' +
-             'open it from the catalogue icon in the chat, and you can send it from the inbox.';
+      // A number connected by pasting a system-user token only has the permissions ticked
+      // when that token was generated. Embedded Signup asks for catalogue access itself;
+      // a hand-entered token does not, even when the catalogues are already assigned to
+      // the system user in Business Settings. Code 100 is Meta saying the token's app was
+      // not granted this call — regenerating the token with catalog management is the
+      // step that actually adds it.
+      return 'This token can message on WhatsApp, but it cannot read catalogues. The number was ' +
+             'connected by pasting a token, and that token was generated without catalogue access. ' +
+             'In Meta Business Settings → Users → System users, open the user this token belongs to, ' +
+             'Generate token, and include catalog management. The catalogues are already assigned to ' +
+             'that user — paste the new token under manual setup. Customers can already open the ' +
+             'catalogue from the icon in the chat.';
     case 190:
       return 'This number needs to be connected to Meta again before its catalogue can be read.';
     default:
       return 'Meta would not open this catalogue. Try again shortly, or tell us if it keeps happening.';
   }
+}
+
+interface NamedCatalogue {
+  id: string;
+  name: string | null;
 }
 
 export interface CatalogueProduct {
@@ -129,6 +143,104 @@ export class CatalogueService {
     }));
   }
 
+  private async graph(path: string, token: string): Promise<{ ok: boolean; status: number; json: any }> {
+    const res = await fetch(`https://graph.facebook.com/${WA_API_VERSION}/${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  }
+
+  private asCatalogues(json: any): NamedCatalogue[] {
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    return rows
+      .filter((c: { id?: string }) => c?.id)
+      .map((c: { id: string; name?: string }) => ({
+        id:   String(c.id),
+        name: c.name ?? null,
+      }));
+  }
+
+  /**
+   * Catalogues this token is actually allowed to see.
+   *
+   * The WhatsApp account edge (`/{waba}/product_catalogs`) is the right list — it is the
+   * catalogue linked to the number — but it demands `catalog_management`. A number
+   * connected by pasting a system-user token often does not have that permission ticked,
+   * so Meta answers 100/200 and the switch stays off even though Business Settings shows
+   * the catalogues assigned to that same system user (the screenshot people send).
+   *
+   * Those assigned catalogues are a different call, `/{system-user}/assigned_product_catalogs`,
+   * and the business that owns the WhatsApp account has `owned_product_catalogs` /
+   * `client_product_catalogs`. Either of those is enough to turn the switch on. The WABA
+   * edge is still tried first, because a catalogue merely assigned to the user is not
+   * always the one customers see.
+   */
+  private async listCatalogues(wabaId: string, token: string): Promise<{
+    catalogues: NamedCatalogue[];
+    error: { code?: number; message?: string } | null;
+    via: string | null;
+  }> {
+    const seen = new Map<string, NamedCatalogue>();
+    let lastError: { code?: number; message?: string } | null = null;
+    let via: string | null = null;
+
+    const take = (label: string, json: any) => {
+      const found = this.asCatalogues(json);
+      if (found.length === 0) return;
+      via ??= label;
+      for (const c of found) seen.set(c.id, c);
+    };
+
+    const note = (label: string, status: number, json: any) => {
+      lastError = json?.error ?? lastError;
+      this.logger.warn(
+        `Could not list catalogues via ${label}: (#${json?.error?.code ?? '?'}) ${json?.error?.message ?? status}`,
+      );
+    };
+
+    const waba = await this.graph(`${wabaId}/product_catalogs?fields=id,name`, token);
+    if (waba.ok) take('waba', waba.json);
+    else note(`WABA ${wabaId}/product_catalogs`, waba.status, waba.json);
+
+    // Hand-entered system-user tokens: the user in the token, then the catalogues
+    // Business Settings has assigned to them. This is the path Embedded Signup never
+    // needs, because that token is granted catalogue access as part of the login.
+    if (seen.size === 0) {
+      const me = await this.graph('me?fields=id', token);
+      const userId = me.ok ? (me.json?.id as string | undefined) : undefined;
+      if (!userId) {
+        note('me', me.status, me.json);
+      } else {
+        const assigned = await this.graph(
+          `${userId}/assigned_product_catalogs?fields=id,name`,
+          token,
+        );
+        if (assigned.ok) take('assigned', assigned.json);
+        else note(`system user ${userId}/assigned_product_catalogs`, assigned.status, assigned.json);
+      }
+    }
+
+    if (seen.size === 0) {
+      const owner = await this.graph(`${wabaId}?fields=owner_business_info`, token);
+      const businessId = owner.ok
+        ? (owner.json?.owner_business_info?.id as string | undefined)
+        : undefined;
+      if (!businessId) {
+        if (!owner.ok) note(`WABA ${wabaId} owner`, owner.status, owner.json);
+      } else {
+        for (const edge of ['owned_product_catalogs', 'client_product_catalogs'] as const) {
+          const listed = await this.graph(`${businessId}/${edge}?fields=id,name`, token);
+          if (listed.ok) take(edge, listed.json);
+          else note(`business ${businessId}/${edge}`, listed.status, listed.json);
+          if (seen.size > 0) break;
+        }
+      }
+    }
+
+    return { catalogues: [...seen.values()], error: seen.size > 0 ? null : lastError, via };
+  }
+
   /**
    * The catalogues this number's WhatsApp account already has.
    *
@@ -143,34 +255,34 @@ export class CatalogueService {
       return { catalogues: [], error: 'This number has no WhatsApp Business Account on record.' };
     }
 
-    const res = await fetch(
-      `https://graph.facebook.com/${WA_API_VERSION}/${row.whatsappBusinessId}` +
-      `/product_catalogs?fields=id,name`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    const json = await res.json().catch(() => null);
-    if (!res.ok) {
+    const listed = await this.listCatalogues(row.whatsappBusinessId, token);
+    const commerce = await this.commerceSettings(row.phoneNumberId, token);
+
+    if (listed.catalogues.length === 0 && listed.error) {
       // Not an error the person reading this can act on by retrying, so it is reported
       // rather than thrown: the screen still needs to render its switch.
-      // Meta's own wording is kept in the log, where it is useful, and nowhere else.
-      this.logger.warn(
-        `Could not list catalogues for WABA ${row.whatsappBusinessId}: ` +
-        `(#${json?.error?.code ?? '?'}) ${json?.error?.message ?? res.status}`,
-      );
-      const commerce = await this.commerceSettings(row.phoneNumberId, token);
       return {
         catalogues: [],
-        error: plainCatalogueError(json?.error),
+        error: plainCatalogueError(listed.error),
+        connected: row.catalogId,
         liveAtMeta: commerce?.catalogVisible ?? null,
         cartEnabled: commerce?.cartEnabled ?? null,
       };
     }
 
-    const catalogues = ((json?.data ?? []) as Record<string, unknown>[]).map((c) => ({
-      id:   String(c.id),
-      name: (c.name as string) ?? null,
-    }));
-    return { catalogues, error: null as string | null, connected: row.catalogId };
+    if (listed.via && listed.via !== 'waba') {
+      this.logger.log(
+        `Listed ${listed.catalogues.length} catalogue(s) for WABA ${row.whatsappBusinessId} via ${listed.via}`,
+      );
+    }
+
+    return {
+      catalogues: listed.catalogues,
+      error: null as string | null,
+      connected: row.catalogId,
+      liveAtMeta: commerce?.catalogVisible ?? null,
+      cartEnabled: commerce?.cartEnabled ?? null,
+    };
   }
 
   /**
@@ -208,20 +320,52 @@ export class CatalogueService {
       `https://graph.facebook.com/${WA_API_VERSION}/${catalogId}?fields=id,name`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
+    let name: string | null = null;
     if (!res.ok) {
       const body2 = await res.json().catch(() => null);
+      const code = body2?.error?.code as number | undefined;
       this.logger.warn(
-        `Could not read catalogue ${catalogId}: (#${body2?.error?.code ?? '?'}) ${body2?.error?.message ?? res.status}`,
+        `Could not read catalogue ${catalogId}: (#${code ?? '?'}) ${body2?.error?.message ?? res.status}`,
       );
-      throw new BadRequestException(plainCatalogueError(body2?.error));
+      // A hand-pasted token can list the catalogues assigned to its system user and still
+      // be refused the catalogue node itself. The id already came from a list Meta
+      // returned, so it is safe to store — product messages use the messaging permission,
+      // which this token has. Only a refusal that is not a permission error is fatal,
+      // because that id may not exist.
+      if (code !== 10 && code !== 100 && code !== 200) {
+        throw new BadRequestException(plainCatalogueError(body2?.error));
+      }
+    } else {
+      const meta = (await res.json()) as { id: string; name?: string };
+      catalogId = meta.id;
+      name = meta.name ?? null;
     }
-    const meta = (await res.json()) as { id: string; name?: string };
 
     await this.prisma.whatsAppIntegration.update({
       where: { id: row.id },
-      data:  { catalogId: meta.id },
+      data:  { catalogId },
     });
-    return { integrationId: row.id, catalogId: meta.id, name: meta.name ?? null };
+
+    // Showing the catalogue in the chat is a WhatsApp setting, not a catalogue-API call,
+    // so a token that cannot list products can still turn the icon and the basket on.
+    try {
+      const commerce = await fetch(
+        `https://graph.facebook.com/${WA_API_VERSION}/${row.phoneNumberId}/whatsapp_commerce_settings`,
+        {
+          method:  'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body:    JSON.stringify({ is_catalog_visible: true, is_cart_enabled: true }),
+        },
+      );
+      if (!commerce.ok) {
+        const errBody = await commerce.text();
+        this.logger.warn(`Could not enable commerce settings: ${commerce.status} ${errBody.slice(0, 300)}`);
+      }
+    } catch (err) {
+      this.logger.warn(`Could not enable commerce settings: ${(err as Error).message}`);
+    }
+
+    return { integrationId: row.id, catalogId, name };
   }
 
   async disconnect(scope: TenantScope, integrationId?: string) {
