@@ -99,6 +99,43 @@ export class StatusBufferService implements OnModuleInit, OnModuleDestroy {
           where: { tenantId, waMessageId: { in: ids }, status: { in: lowerStatuses as never[] } },
           data:  { status: status.toUpperCase() as never },
         });
+
+        // Why it failed, kept on the message itself.
+        //
+        // Meta's reason was pulled out of the webhook and handed to this buffer, and
+        // then only ever written onto campaign rows — so a message sent by hand from
+        // the inbox showed a failure mark with nothing behind it, and "why did this not
+        // go?" had no answer anywhere in the product. One update per failure rather than
+        // the bulk path, because a reason differs per message; failures are rare enough
+        // for that to cost nothing.
+        if (status === 'failed') {
+          for (const item of group) {
+            if (item.errorCode === undefined && !item.errorDetail) continue;
+            const row = await this.prisma.message.findFirst({
+              where:  { tenantId, waMessageId: item.waMessageId },
+              select: { id: true, metadata: true },
+            });
+            if (!row) continue;
+            await this.prisma.message.update({
+              where: { id: row.id },
+              data:  {
+                metadata: {
+                  ...((row.metadata ?? {}) as Record<string, unknown>),
+                  failure: {
+                    code:   item.errorCode ?? null,
+                    title:  item.errorTitle ?? null,
+                    detail: item.errorDetail ?? null,
+                    at:     now.toISOString(),
+                  },
+                } as never,
+              },
+            });
+            this.logger.warn(
+              `Message ${item.waMessageId} failed: ${item.errorCode ?? '?'} ` +
+              `${item.errorTitle ?? ''} — ${item.errorDetail ?? 'no detail from Meta'}`,
+            );
+          }
+        }
       } catch (err: any) {
         this.logger.error(`message flush (${status}): ${err.message}`);
       }
