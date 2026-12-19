@@ -2,6 +2,32 @@ import { Injectable, BadRequestException, NotFoundException, Logger } from '@nes
 import { PrismaService } from '@lib/prisma';
 import { TenantScope, decryptSecret, WA_API_VERSION } from '@lib/common';
 
+/**
+ * Meta's refusal, said in words the business owner can act on.
+ *
+ * (#100) "This application has not been approved to use this api" names a permission
+ * missing from *our* Meta app, not anything wrong on the customer's side — they can have
+ * the catalogue correctly built and connected in Commerce Manager and still see it. Shown
+ * raw it reads as their fault and sends them searching their own settings, so it is
+ * translated, and it says what still works meanwhile: the catalogue icon in the chat
+ * header and the catalogue card from the inbox both go through Meta's own connection to
+ * the number and need none of this.
+ */
+function plainCatalogueError(err: { code?: number; message?: string } | null | undefined): string {
+  switch (err?.code) {
+    case 10:
+    case 100:
+    case 200:
+      return 'Waboxa cannot read your product list yet — our WhatsApp app is still waiting on ' +
+             'catalogue permission from Meta. Your catalogue itself is fine: customers can already ' +
+             'open it from the catalogue icon in the chat, and you can send it from the inbox.';
+    case 190:
+      return 'This number needs to be connected to Meta again before its catalogue can be read.';
+    default:
+      return 'Meta would not open this catalogue. Try again shortly, or tell us if it keeps happening.';
+  }
+}
+
 export interface CatalogueProduct {
   id: string;
   retailerId: string;
@@ -80,13 +106,12 @@ export class CatalogueService {
     if (!res.ok) {
       // Not an error the person reading this can act on by retrying, so it is reported
       // rather than thrown: the screen still needs to render its switch.
+      // Meta's own wording is kept in the log, where it is useful, and nowhere else.
       this.logger.warn(
-        `Could not list catalogues for WABA ${row.whatsappBusinessId}: ${json?.error?.message ?? res.status}`,
+        `Could not list catalogues for WABA ${row.whatsappBusinessId}: ` +
+        `(#${json?.error?.code ?? '?'}) ${json?.error?.message ?? res.status}`,
       );
-      return {
-        catalogues: [],
-        error: json?.error?.message ?? 'Meta would not list the catalogues for this account.',
-      };
+      return { catalogues: [], error: plainCatalogueError(json?.error) };
     }
 
     const catalogues = ((json?.data ?? []) as Record<string, unknown>[]).map((c) => ({
@@ -133,10 +158,10 @@ export class CatalogueService {
     );
     if (!res.ok) {
       const body2 = await res.json().catch(() => null);
-      throw new BadRequestException(
-        body2?.error?.message ??
-        'Meta could not read that catalogue. Check that this number\'s business owns it.',
+      this.logger.warn(
+        `Could not read catalogue ${catalogId}: (#${body2?.error?.code ?? '?'}) ${body2?.error?.message ?? res.status}`,
       );
+      throw new BadRequestException(plainCatalogueError(body2?.error));
     }
     const meta = (await res.json()) as { id: string; name?: string };
 
@@ -181,7 +206,11 @@ export class CatalogueService {
     );
     const json = await res.json().catch(() => null);
     if (!res.ok) {
-      throw new BadRequestException(json?.error?.message ?? 'Could not read the catalogue from Meta');
+      this.logger.warn(
+        `Could not read products of ${row.catalogId}: ` +
+        `(#${json?.error?.code ?? '?'}) ${json?.error?.message ?? res.status}`,
+      );
+      throw new BadRequestException(plainCatalogueError(json?.error));
     }
 
     const products: CatalogueProduct[] = (json?.data ?? []).map((p: Record<string, unknown>) => ({
