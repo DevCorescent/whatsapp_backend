@@ -1961,6 +1961,8 @@ enum NotificationType {
   HANDOVER_REQUESTED
   /// A lead the model scored highly enough to be worth someone's attention.
   LEAD_QUALIFIED
+  /// A support ticket was raised, by a person or against a conversation.
+  TICKET_CREATED
 }
 
 /// The audio of a call, captured in the agent's browser and stored on our side.

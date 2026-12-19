@@ -15,7 +15,7 @@ export interface NotifyInput {
   businessId?: string | null;
   recipients:  NotificationRecipients;
   type:        'NEW_MESSAGE' | 'MISSED_CALL' | 'CAMPAIGN_COMPLETED' | 'CONVERSATION_ASSIGNED' | 'LEAD_ASSIGNED'
-             | 'HANDOVER_REQUESTED' | 'LEAD_QUALIFIED' | 'SYSTEM';
+             | 'TICKET_CREATED' | 'HANDOVER_REQUESTED' | 'LEAD_QUALIFIED' | 'SYSTEM';
   title:       string;
   body?:       string | null;
   href?:       string | null;
@@ -73,7 +73,14 @@ export class NotificationsService {
   private async notifyOne(input: NotifyInput, user: { id: string; notificationPrefs: unknown }) {
     const prefs: NotificationPrefs = mergePrefs(user.notificationPrefs);
     const event = EVENT_FOR_TYPE[input.type];
-    const channel = event ? prefs[event] : { inApp: true, desktop: true, sound: false, email: false };
+    const channel = event ? prefs[event] : null;
+    // An unmapped type used to fall through to "notify anyway", which meant it could not
+    // be switched off by anyone. Silence is the safer default: EVENT_FOR_TYPE is the one
+    // place to add a new type, and a missing entry should be noticed, not broadcast.
+    if (!channel) {
+      this.logger.warn(`No preference mapping for notification type ${input.type} — not sent`);
+      return;
+    }
     if (!channel.inApp && !channel.desktop) return;
 
     const data = { ...(input.data ?? {}), ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}) };

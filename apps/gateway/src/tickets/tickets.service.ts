@@ -1,10 +1,13 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope } from '@lib/common';
+import { TenantScope, NotificationsService, MANAGER_ROLES } from '@lib/common';
 
 @Injectable()
 export class TicketsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notifications: NotificationsService,
+  ) {}
 
   async list(
     scope: TenantScope,
@@ -58,7 +61,7 @@ export class TicketsService {
       slaDeadline?:    string;
     },
   ) {
-    return this.prisma.ticket.create({
+    const ticket = await this.prisma.ticket.create({
       data: {
         tenantId:       scope.tenantId,
         businessId:     scope.businessId,
@@ -71,6 +74,29 @@ export class TicketsService {
         status:         'OPEN',
       },
     });
+
+    // Whoever it lands on, or the managers when it lands on nobody — an unassigned
+    // ticket that notifies no one is how a ticket sits open for a week. The person who
+    // raised it is skipped: they were there.
+    const recipients = ticket.assignedToId
+      ? { userIds: [ticket.assignedToId] }
+      : { roles: MANAGER_ROLES, excludeUserIds: [scope.userId] };
+    void this.notifications.notify({
+      tenantId:   scope.tenantId,
+      businessId: scope.businessId,
+      recipients,
+      type:       'TICKET_CREATED',
+      title:      ticket.assignedToId === scope.userId
+        ? `Ticket: ${ticket.subject}`
+        : ticket.assignedToId
+          ? `Ticket assigned to you: ${ticket.subject}`
+          : `New ticket: ${ticket.subject}`,
+      body:       `${ticket.priority} priority`,
+      href:       `/tickets?t=${ticket.id}`,
+      data:       { ticketId: ticket.id, conversationId: ticket.conversationId },
+    });
+
+    return ticket;
   }
 
   async get(scope: TenantScope, id: string) {
