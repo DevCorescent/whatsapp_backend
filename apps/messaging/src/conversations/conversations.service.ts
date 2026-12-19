@@ -388,6 +388,15 @@ export class ConversationsService {
     headerMediaUrl?: string | null;
     /** Our own copy of an uploaded header file, which outlives Meta's media id. */
     headerMediaStoredUrl?: string | null;
+    /**
+     * One image or video per carousel card, in card order.
+     *
+     * A carousel's whole point is that the cards differ from one send to the next, and
+     * the payload builder has always accepted this — it was the inbox that never asked
+     * for it, so every send went out with whatever was saved on the template. A card
+     * left empty still falls back to that.
+     */
+    cardMedia?: ({ id?: string | null; link?: string | null } | null)[] | null;
   }) {
     const conv = await this.prisma.conversation.findFirst({
       where:   { id: conversationId, tenantId: scope.tenantId, businessId: scope.businessId },
@@ -422,6 +431,7 @@ export class ConversationsService {
       headerVarMapping: body.headerVarMapping,
       headerMediaId:    body.headerMediaId,
       headerMediaUrl:   body.headerMediaUrl,
+      cardMedia:        body.cardMedia ?? null,
       phones:           [],
     });
     if (missing.length) throw new BadRequestException(describeMissing(missing));
@@ -437,6 +447,7 @@ export class ConversationsService {
       variables,
       headerMediaId:  body.headerMediaId ?? null,
       headerMediaUrl: body.headerMediaUrl ?? null,
+      cardMedia:      body.cardMedia ?? null,
     });
 
     const to = conv.contact.phone ?? conv.contact.waId ?? '';
