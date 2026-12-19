@@ -73,14 +73,60 @@ export class CatalogueService {
     return { row, token };
   }
 
+  /**
+   * What Meta says this number is showing its customers.
+   *
+   * This is the one commerce call our token can make: listing the account's catalogues
+   * needs a permission the platform app does not hold, but the number's own commerce
+   * settings do not. It is worth asking, because without it a number whose catalogue is
+   * connected and live at Meta is reported here as having none — which is both wrong and
+   * the opposite of reassuring for somebody who has just finished connecting one.
+   *
+   * Any failure means "we could not ask", never "there is none".
+   */
+  private async commerceSettings(phoneNumberId: string, token: string) {
+    try {
+      const res = await fetch(
+        `https://graph.facebook.com/${WA_API_VERSION}/${phoneNumberId}/whatsapp_commerce_settings`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const json = await res.json().catch(() => null);
+      if (!res.ok) return null;
+      const first = (json?.data ?? [])[0] as Record<string, unknown> | undefined;
+      if (!first) return null;
+      return {
+        catalogVisible: Boolean(first.is_catalog_visible),
+        cartEnabled:    Boolean(first.is_cart_enabled),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /** Which catalogue, if any, each of this department's numbers is connected to. */
   async status(scope: TenantScope) {
     const rows = await this.prisma.whatsAppIntegration.findMany({
       where:  { businessId: scope.businessId, tenantId: scope.tenantId, isActive: true },
-      select: { id: true, displayName: true, phoneNumber: true, catalogId: true, isDefault: true },
+      select: {
+        id: true, displayName: true, phoneNumber: true, catalogId: true, isDefault: true,
+        phoneNumberId: true, accessToken: true,
+      },
       orderBy: { isDefault: 'desc' },
     });
-    return rows.map((r) => ({ ...r, connected: Boolean(r.catalogId) }));
+
+    // One call per number, all at once — a department has a handful, and a slow or
+    // failed one must not hold up or empty the list.
+    return Promise.all(rows.map(async ({ accessToken, phoneNumberId, ...r }) => {
+      const token = accessToken ? decryptSecret(accessToken) : null;
+      const commerce = token ? await this.commerceSettings(phoneNumberId, token) : null;
+      return {
+        ...r,
+        connected: Boolean(r.catalogId),
+        /** Meta's own answer: is this number showing a catalogue to its customers? */
+        liveAtMeta: commerce?.catalogVisible ?? null,
+        cartEnabled: commerce?.cartEnabled ?? null,
+      };
+    }));
   }
 
   /**
@@ -111,7 +157,13 @@ export class CatalogueService {
         `Could not list catalogues for WABA ${row.whatsappBusinessId}: ` +
         `(#${json?.error?.code ?? '?'}) ${json?.error?.message ?? res.status}`,
       );
-      return { catalogues: [], error: plainCatalogueError(json?.error) };
+      const commerce = await this.commerceSettings(row.phoneNumberId, token);
+      return {
+        catalogues: [],
+        error: plainCatalogueError(json?.error),
+        liveAtMeta: commerce?.catalogVisible ?? null,
+        cartEnabled: commerce?.cartEnabled ?? null,
+      };
     }
 
     const catalogues = ((json?.data ?? []) as Record<string, unknown>[]).map((c) => ({
