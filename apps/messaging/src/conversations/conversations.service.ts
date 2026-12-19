@@ -512,6 +512,22 @@ export class ConversationsService {
             text: b.text ?? null,
             url:  b.type === 'URL' ? (variables[`url_${i + 1}`] || b.url || null) : null,
           })),
+          // A carousel's cards, each with the picture that actually went — the one
+          // chosen for this send, or the template's own when none was. Without this the
+          // thread showed the body text and nothing else, so an agent could not see the
+          // cards the customer was looking at.
+          ...(spec.cards?.length
+            ? {
+                cards: spec.cards.map((card, i) => ({
+                  headerFormat: card.headerFormat ?? null,
+                  headerUrl:    body.cardMedia?.[i]?.link ?? card.headerUrl ?? null,
+                  body:         card.body ?? null,
+                  buttons:      (card.buttons ?? []).map((b) => ({
+                    type: b.type, text: b.text ?? null, url: b.url ?? null,
+                  })),
+                })),
+              }
+            : {}),
         } as any,
         status:     'SENT',
         isNote:     false,
