@@ -188,7 +188,8 @@ model WhatsAppIntegration {
   updatedAt              DateTime       @updatedAt
   codeVerificationStatus String?
   qualityRating          String?
-  /// WhatsApp Business API messaging tier (1=250, 2=2000, 3=10000, 0=unlimited/day)
+  /// 24-hour portfolio cap from Meta. 0 = unlimited. Values above 4 are that cap
+  /// (10000 means 10,000 people). 1–4 are the old index, used only until the first live read.
   messagingTier          Int            @default(1)
   /// When true, calling is switched on and off to match the department's business
   /// hours instead of being left on. Meta holds the live setting; a scheduler keeps

@@ -20,6 +20,40 @@ import { CampaignProgressService } from './campaign-progress.service';
  */
 const HALT_KEY = (campaignId: string) => `campaign:halted:${campaignId}`;
 
+/** Portfolio messaging limit. 0 means unlimited. Null means the value was not a limit. */
+function capFromMetaLimit(raw: string): number | null {
+  const v = raw.trim().toUpperCase();
+  const table: Record<string, number> = {
+    TIER_50: 50,
+    TIER_250: 250,
+    TIER_1K: 1_000,
+    TIER_2K: 2_000,
+    TIER_10K: 10_000,
+    TIER_100K: 100_000,
+    TIER_UNLIMITED: 0,
+  };
+  if (v in table) return table[v];
+  if (v === 'UNLIMITED') return 0;
+  return null;
+}
+
+function readLimitToken(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const nested = obj.current_limit ?? obj.tier ?? obj.messaging_limit_tier;
+    if (typeof nested === 'string' && nested.trim()) return nested;
+  }
+  return null;
+}
+
+/** The portfolio field exists from Graph v24. Older versions still report the retired 250 tier. */
+function messagingLimitApiVersion(): string {
+  const configured = process.env.WHATSAPP_API_VERSION ?? 'v24.0';
+  const major = Number(configured.replace(/^v/i, '').split('.')[0]);
+  return Number.isFinite(major) && major >= 24 ? `v${major}.0` : 'v24.0';
+}
+
 @Injectable()
 export class CampaignsService {
   private readonly logger = new Logger(CampaignsService.name);
@@ -594,39 +628,119 @@ export class CampaignsService {
 
   // ── Tier limits ────────────────────────────────────────────────────────────
 
-  /** Returns the daily send cap for a messaging tier (0 = unlimited). */
   /**
    * What is left of this number's 24-hour sending allowance.
    *
-   * WhatsApp caps how many people a number may start conversations with per rolling day,
-   * by tier. The cap used to be checked only at launch, so a campaign built for five
-   * thousand people on a 250 tier looked fine for as long as it sat in drafts and failed
-   * the moment someone pressed send — usually the moment it mattered. Exposed here so
-   * the figure can be shown while the audience is still being chosen.
+   * The number used to be a column that defaults to tier 1 (250) and was never updated,
+   * so a portfolio Meta had already raised to 10,000 still showed 250 and refused the
+   * rest. The portfolio limit is read from Meta on each check and stored afterwards.
    */
   async tierAllowance(scope: TenantScope, whatsappIntegrationId?: string) {
-    const integration = whatsappIntegrationId
-      ? await this.prisma.whatsAppIntegration.findFirst({
-          where:  { id: whatsappIntegrationId, businessId: scope.businessId },
-          select: { messagingTier: true },
-        })
-      : await this.prisma.whatsAppIntegration.findFirst({
-          where:  { businessId: scope.businessId, isDefault: true, isActive: true },
-          select: { messagingTier: true },
-        });
-
+    const integration = await this.messagingIntegration(scope.businessId, whatsappIntegrationId);
+    const cap = await this.liveDailyCap(integration);
     const tier = integration?.messagingTier ?? 1;
-    const cap  = this.tierDailyCap(tier);
-    // Tier 0 is Meta's unlimited tier, which the cap table reports as 0.
     if (cap <= 0) return { tier, cap: null, used: 0, remaining: null, unlimited: true };
 
     const used = await this.sent24h(scope.businessId);
     return { tier, cap, used, remaining: Math.max(0, cap - used), unlimited: false };
   }
 
+  private messagingIntegration(businessId: string, whatsappIntegrationId?: string) {
+    const select = {
+      id: true,
+      phoneNumberId: true,
+      whatsappBusinessId: true,
+      accessToken: true,
+      messagingTier: true,
+    };
+    return whatsappIntegrationId
+      ? this.prisma.whatsAppIntegration.findFirst({
+          where: { id: whatsappIntegrationId, businessId },
+          select,
+        })
+      : this.prisma.whatsAppIntegration.findFirst({
+          where: { businessId, isDefault: true, isActive: true },
+          select,
+        });
+  }
+
+  /**
+   * Unique people this portfolio may message in a rolling day. 0 means unlimited.
+   * A failed read falls back to the last cap we stored.
+   */
+  private async liveDailyCap(integration: {
+    id: string;
+    phoneNumberId: string;
+    whatsappBusinessId: string;
+    accessToken: string | null;
+    messagingTier: number;
+  } | null): Promise<number> {
+    if (!integration) return this.tierDailyCap(1);
+
+    const token = decryptSecret(integration.accessToken);
+    const reported = token
+      ? await this.askMetaMessagingLimit(token, integration.phoneNumberId, integration.whatsappBusinessId)
+      : null;
+    if (reported == null) return this.tierDailyCap(integration.messagingTier);
+
+    const stored = reported;
+    if (stored !== integration.messagingTier) {
+      await this.prisma.whatsAppIntegration.update({
+        where: { id: integration.id },
+        data:  { messagingTier: stored },
+      }).catch((err) => this.logger.warn(`Could not store messaging limit: ${err}`));
+      integration.messagingTier = stored;
+    }
+    return reported;
+  }
+
+  /**
+   * Portfolio limit, not the old per-number tier. The field only exists on Graph
+   * v24 and newer; older versions still answer with the deprecated 250-tier.
+   */
+  private async askMetaMessagingLimit(
+    token: string,
+    phoneNumberId: string,
+    wabaId: string,
+  ): Promise<number | null> {
+    const version = messagingLimitApiVersion();
+    const headers = { Authorization: `Bearer ${token}` };
+    const fields = 'whatsapp_business_manager_messaging_limit,messaging_limit_tier';
+    for (const id of [phoneNumberId, wabaId]) {
+      if (!id) continue;
+      try {
+        const res = await fetch(
+          `https://graph.facebook.com/${version}/${id}?fields=${fields}`,
+          { headers },
+        );
+        const json: any = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          this.logger.warn(
+            `messaging limit ${id} — ${res.status} ${json?.error?.message ?? ''}`.trim(),
+          );
+          continue;
+        }
+        const raw = readLimitToken(json?.whatsapp_business_manager_messaging_limit)
+          ?? readLimitToken(json?.messaging_limit_tier);
+        const cap = raw ? capFromMetaLimit(raw) : null;
+        if (cap != null) return cap;
+        this.logger.warn(`messaging limit ${id} — unrecognised ${raw ?? JSON.stringify(json).slice(0, 180)}`);
+      } catch (err) {
+        this.logger.warn(`messaging limit ${id} — ${err}`);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 0 = unlimited. Values above 4 are the cap itself, saved after a live read.
+   * 1–4 are the old index (250 / 2,000 / 10,000 / 100,000) for a row not read yet.
+   */
   private tierDailyCap(tier: number): number {
-    const caps: Record<number, number> = { 1: 250, 2: 2000, 3: 10000, 4: 100000 };
-    return caps[tier] ?? 0;
+    if (tier === 0) return 0;
+    if (tier > 4) return tier;
+    const legacy: Record<number, number> = { 1: 250, 2: 2000, 3: 10000, 4: 100000 };
+    return legacy[tier] ?? 0;
   }
 
   /** Count outbound campaign messages sent from this business in the last 24 hours. */
@@ -653,17 +767,11 @@ export class CampaignsService {
     }
 
     // ── Tier limit check ──────────────────────────────────────────────────────
-    const integration = campaign.whatsappIntegrationId
-      ? await this.prisma.whatsAppIntegration.findUnique({
-          where:  { id: campaign.whatsappIntegrationId },
-          select: { messagingTier: true },
-        })
-      : await this.prisma.whatsAppIntegration.findFirst({
-          where:  { businessId: scope.businessId, isDefault: true, isActive: true },
-          select: { messagingTier: true },
-        });
-
-    const cap = this.tierDailyCap(integration?.messagingTier ?? 1);
+    const integration = await this.messagingIntegration(
+      scope.businessId,
+      campaign.whatsappIntegrationId ?? undefined,
+    );
+    const cap = await this.liveDailyCap(integration);
     if (cap > 0) {
       const [alreadySent, recipientCount] = await Promise.all([
         this.sent24h(scope.businessId),
