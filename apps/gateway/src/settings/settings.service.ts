@@ -631,6 +631,38 @@ export class SettingsService {
   }
 
   /**
+   * A Meta app secret, or nothing — never something that merely looks like an id.
+   *
+   * The field sits directly under "WhatsApp Business Account ID", and somebody pasted a
+   * sixteen-digit App *ID* into it. It was stored without a murmur, and because the
+   * signature check used it in preference to the platform's, every webhook Meta sent was
+   * refused: no inbound messages, no delivery receipts, and nothing on any screen saying
+   * so. Sending carried on working, which made it look like the product had broken.
+   *
+   * An app secret is thirty-two hexadecimal characters and always has letters in it. A
+   * run of digits is an id, and saying so beats storing it.
+   */
+  private cleanAppSecret(raw?: string | null): string | null {
+    const value = (raw ?? '').trim();
+    if (!value) return null;
+
+    if (/^\d+$/.test(value)) {
+      throw new BadRequestException(
+        'That looks like an App ID, not an App secret. The secret is 32 characters with ' +
+        'letters in it — Meta app → Settings → Basic → App Secret. Leave it empty unless ' +
+        'this number is on your own Meta app.',
+      );
+    }
+    if (!/^[0-9a-f]{32}$/i.test(value)) {
+      throw new BadRequestException(
+        'An App secret is 32 hexadecimal characters. Check it, or leave the field empty ' +
+        'to use the platform app.',
+      );
+    }
+    return value;
+  }
+
+  /**
    * Tell Meta to send this account's messages to our webhook.
    *
    * Without it Meta accepts the number, lets it send, reports it healthy — and delivers
@@ -727,10 +759,10 @@ export class SettingsService {
 
     // Checked before anything is written: a token that Meta will not answer for is worth
     // refusing now rather than storing and discovering on the first send.
+    const secret = this.cleanAppSecret(data.appSecret);
+
     const details = await this.fetchNumberDetails(phoneNumberId, token);
     await this.subscribeWebhook(wabaId, token);
-
-    const secret = data.appSecret?.trim();
     const existing = await this.prisma.whatsAppIntegration.findUnique({
       where: { phoneNumberId }, select: { id: true },
     });
@@ -760,15 +792,48 @@ export class SettingsService {
       },
     });
 
+    // Connecting a number decides whether a business can be reached at all, and until
+    // now it left no trace: when one stopped receiving, there was no way to find out when
+    // it had last been touched or by whom.
+    await this.recordNumberChange(scope, existing ? 'WHATSAPP_NUMBER_RECONNECTED' : 'WHATSAPP_NUMBER_CONNECTED', {
+      phoneNumberId, wabaId, phoneNumber: data.phoneNumber ?? null,
+      ownAppSecret: Boolean(secret),
+    });
+
     return this.connected(row, !existing);
   }
 
+  /** An audit row for anything that changes how a number is reached. */
+  private async recordNumberChange(
+    scope: TenantScope,
+    action: string,
+    data: Record<string, unknown>,
+  ): Promise<void> {
+    // Never the secret or the token themselves — only that one was given.
+    await this.prisma.auditLog.create({
+      data: {
+        tenantId:   scope.tenantId,
+        userId:     scope.userId,
+        action,
+        resource:   'whatsapp_integration',
+        resourceId: String(data.phoneNumberId ?? ''),
+        metadata:   data as any,
+      },
+    }).catch((err) => {
+      this.logger.warn(`Could not record ${action}: ${(err as Error).message}`);
+    });
+  }
+
   async disconnectIntegration(scope: TenantScope, id: string) {
-    await this.getIntegration(scope, id);
-    return this.prisma.whatsAppIntegration.update({
+    const integration = await this.getIntegration(scope, id);
+    const row = await this.prisma.whatsAppIntegration.update({
       where: { id },
       data:  { accessToken: null, isActive: false },
     });
+    await this.recordNumberChange(scope, 'WHATSAPP_NUMBER_DISCONNECTED', {
+      phoneNumberId: integration.phoneNumberId, phoneNumber: integration.phoneNumber ?? null,
+    });
+    return row;
   }
 
   async testIntegration(scope: TenantScope, id: string) {

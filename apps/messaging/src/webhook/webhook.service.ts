@@ -179,19 +179,56 @@ export class WebhookService {
     }
   }
 
-  async resolveAppSecret(phoneNumberId: string | null): Promise<string> {
+  /**
+   * Every secret this account's webhooks could legitimately be signed with.
+   *
+   * It used to return one — the number's own, if it had one — and a wrong value there
+   * meant every webhook Meta sent was thrown away with a 403. That is exactly what
+   * happened: somebody pasted an App *ID* into a field labelled App *secret*, and from
+   * that moment the account received nothing at all. No inbound messages, no delivery
+   * receipts, and nothing on any screen to say why; sending went on working, because
+   * sending is a plain API call and never checks a signature.
+   *
+   * The platform's own secret is now always offered as well. A number connected to the
+   * platform app — which is nearly all of them — then keeps working whatever is in that
+   * field, and a number on its own Meta app is still verified against its own.
+   */
+  async resolveAppSecrets(phoneNumberId: string | null): Promise<string[]> {
+    const candidates: string[] = [];
+    const add = (value?: string | null) => {
+      const plain = value ? decryptSecret(value) : null;
+      if (plain && !candidates.includes(plain)) candidates.push(plain);
+    };
+
     if (phoneNumberId) {
       const integration = await this.getIntegration(phoneNumberId);
-      if (integration?.appSecret) {
-        const plain = decryptSecret(integration.appSecret);
-        if (plain) return plain;
-      }
-      if (integration?.business?.whatsappAppSecret) {
-        const plain = decryptSecret(integration.business.whatsappAppSecret);
-        if (plain) return plain;
+      add(integration?.appSecret);
+      add(integration?.business?.whatsappAppSecret);
+    }
+    add(this.cfg.get<string>('WHATSAPP_APP_SECRET', ''));
+
+    return candidates;
+  }
+
+  /** Kept for callers that only want one; prefer resolveAppSecrets. */
+  async resolveAppSecret(phoneNumberId: string | null): Promise<string> {
+    const [first] = await this.resolveAppSecrets(phoneNumberId);
+    return first ?? '';
+  }
+
+  /** Whether this body was signed with any secret this account could be using. */
+  async verifyWithAnySecret(
+    rawBody: Buffer,
+    signature: string | null,
+    phoneNumberId: string | null,
+  ): Promise<{ ok: boolean; usedFallback: boolean }> {
+    const candidates = await this.resolveAppSecrets(phoneNumberId);
+    for (const [i, secret] of candidates.entries()) {
+      if (this.verifySignature(rawBody, signature, secret)) {
+        return { ok: true, usedFallback: i > 0 };
       }
     }
-    return this.cfg.get<string>('WHATSAPP_APP_SECRET', '');
+    return { ok: false, usedFallback: false };
   }
 
   // ── Tenant resolution ─────────────────────────────────────────────────────

@@ -45,6 +45,20 @@ export class GatewayWebhookController {
     throw new ForbiddenException('Webhook verification failed');
   }
 
+  /** How recently each number was warned about its stored app secret. */
+  private readonly secretWarnedAt = new Map<string, number>();
+
+  private warnStoredSecretWrong(phoneNumberId: string | null): void {
+    const key = phoneNumberId ?? 'unknown';
+    const last = this.secretWarnedAt.get(key) ?? 0;
+    if (Date.now() - last < 60_000) return;
+    this.secretWarnedAt.set(key, Date.now());
+    this.logger.warn(
+      `The app secret stored against ${key} does not match what Meta signs with — ` +
+      `accepted on the platform secret instead. Clear that number's app secret.`,
+    );
+  }
+
   // ── POST: Inbound WhatsApp messages & statuses ────────────────────────────
   @Post('whatsapp')
   @HttpCode(HttpStatus.OK)
@@ -57,11 +71,17 @@ export class GatewayWebhookController {
     const rawText = rawBody.toString('utf8');
 
     const phoneNumberId = this.webhook.extractPhoneNumberId(rawText);
-    const appSecret     = await this.webhook.resolveAppSecret(phoneNumberId);
+    const verdict = await this.webhook.verifyWithAnySecret(rawBody, signature, phoneNumberId);
 
-    if (!this.webhook.verifySignature(rawBody, signature, appSecret)) {
+    if (!verdict.ok) {
       this.logger.warn(`Signature verification failed for phoneNumberId=${phoneNumberId ?? 'null'}`);
       throw new ForbiddenException('Invalid signature');
+    }
+    if (verdict.usedFallback) {
+      // Accepted, but on a secret other than the one stored against this number — so the
+      // stored one is wrong and somebody should take it out. Said once a minute at most,
+      // because it would otherwise repeat on every single webhook.
+      this.warnStoredSecretWrong(phoneNumberId);
     }
 
     try {

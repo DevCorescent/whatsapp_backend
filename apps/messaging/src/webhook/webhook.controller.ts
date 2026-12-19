@@ -44,11 +44,19 @@ export class WebhookController {
     const rawText = rawBody.toString('utf8');
 
     const phoneNumberId = this.webhookService.extractPhoneNumberId(rawText);
-    const appSecret     = await this.webhookService.resolveAppSecret(phoneNumberId);
+    // Any secret this account could legitimately be signed with, so a wrong value in
+    // one number's own field cannot throw away everything Meta sends.
+    const verdict = await this.webhookService.verifyWithAnySecret(rawBody, signature, phoneNumberId);
 
-    if (!this.webhookService.verifySignature(rawBody, signature, appSecret)) {
+    if (!verdict.ok) {
       this.logger.warn('Signature verification failed');
       throw new ForbiddenException('Invalid signature');
+    }
+    if (verdict.usedFallback) {
+      this.logger.warn(
+        `The app secret stored against ${phoneNumberId ?? 'this number'} does not match ` +
+        `what Meta signs with — accepted on the platform secret instead.`,
+      );
     }
 
     try {
