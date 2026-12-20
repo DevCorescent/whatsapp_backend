@@ -300,20 +300,28 @@ export class CatalogueService {
 
     if (!catalogId) {
       const found = await this.available(scope, body.integrationId);
-      if (found.error) throw new BadRequestException(found.error);
-      if (found.catalogues.length === 0) {
-        throw new BadRequestException(
-          'This WhatsApp account has no catalogue yet. Create one in Meta Commerce Manager, ' +
-          'then switch this on again.',
-        );
-      }
       if (found.catalogues.length > 1) {
         throw new BadRequestException(
           `This account has ${found.catalogues.length} catalogues, so pick one: ` +
           found.catalogues.map((c) => c.name ?? c.id).join(', '),
         );
       }
-      catalogId = found.catalogues[0].id;
+      if (found.catalogues.length === 1) {
+        catalogId = found.catalogues[0].id;
+      } else if (found.liveAtMeta || found.error) {
+        // The catalogue is already attached in WhatsApp Manager. Listing it needs a
+        // permission this token may not have, but showing the icon does not.
+        const shown = await this.setCommerceVisible(row.phoneNumberId, token, true);
+        if (!shown && !found.liveAtMeta) {
+          throw new BadRequestException(found.error ?? 'Meta would not show this catalogue.');
+        }
+        return { integrationId: row.id, catalogId: row.catalogId, name: null };
+      } else {
+        throw new BadRequestException(
+          'This WhatsApp account has no catalogue yet. Create one in Meta Commerce Manager, ' +
+          'then switch this on again.',
+        );
+      }
     }
 
     const res = await fetch(
@@ -348,28 +356,41 @@ export class CatalogueService {
 
     // Showing the catalogue in the chat is a WhatsApp setting, not a catalogue-API call,
     // so a token that cannot list products can still turn the icon and the basket on.
-    try {
-      const commerce = await fetch(
-        `https://graph.facebook.com/${WA_API_VERSION}/${row.phoneNumberId}/whatsapp_commerce_settings`,
-        {
-          method:  'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body:    JSON.stringify({ is_catalog_visible: true, is_cart_enabled: true }),
-        },
-      );
-      if (!commerce.ok) {
-        const errBody = await commerce.text();
-        this.logger.warn(`Could not enable commerce settings: ${commerce.status} ${errBody.slice(0, 300)}`);
-      }
-    } catch (err) {
-      this.logger.warn(`Could not enable commerce settings: ${(err as Error).message}`);
-    }
+    await this.setCommerceVisible(row.phoneNumberId, token, true);
 
     return { integrationId: row.id, catalogId, name };
   }
 
+  /**
+   * Show or hide the catalogue icon and basket. This is a setting on the phone number,
+   * not a catalogue-list call, so a token that cannot read the product list can still
+   * change it. The catalogue itself stays in Commerce Manager either way.
+   */
+  private async setCommerceVisible(phoneNumberId: string, token: string, visible: boolean) {
+    try {
+      const commerce = await fetch(
+        `https://graph.facebook.com/${WA_API_VERSION}/${phoneNumberId}/whatsapp_commerce_settings`,
+        {
+          method:  'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body:    JSON.stringify({ is_catalog_visible: visible, is_cart_enabled: visible }),
+        },
+      );
+      if (!commerce.ok) {
+        const errBody = await commerce.text();
+        this.logger.warn(`Could not set commerce settings: ${commerce.status} ${errBody.slice(0, 300)}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      this.logger.warn(`Could not set commerce settings: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
   async disconnect(scope: TenantScope, integrationId?: string) {
-    const { row } = await this.integration(scope, integrationId);
+    const { row, token } = await this.integration(scope, integrationId);
+    await this.setCommerceVisible(row.phoneNumberId, token, false);
     await this.prisma.whatsAppIntegration.update({ where: { id: row.id }, data: { catalogId: null } });
     return { integrationId: row.id, connected: false };
   }
