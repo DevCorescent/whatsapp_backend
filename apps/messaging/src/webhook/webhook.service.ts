@@ -32,8 +32,7 @@ interface IntegrationRow {
  * nothing said so.
  *
  * They map to what the chat already expects to read: a button tap is an interactive
- * reply, and a reaction is stored as text with the emoji in its metadata — which is what
- * the renderer has always looked for.
+ * reply. A reaction never becomes a row — it is written onto the message it names.
  *
  * `contacts` and `order` were missing outright and fell through to TEXT with no content,
  * so a shared contact card and a placed order both read "Unsupported message".
@@ -402,6 +401,13 @@ export class WebhookService {
     message: WAMessage,
     contacts: WAContact[],
   ): Promise<void> {
+    // A reaction is not a message. Meta names the message it belongs to; storing it as
+    // its own row is what put a lone emoji in the thread, detached from that message.
+    if (message.type === 'reaction') {
+      await this.applyReaction(identity, message);
+      return;
+    }
+
     const contact    = contacts.find(c => c.wa_id === message.from) ?? contacts[0];
     const contactName = contact?.profile?.name;
     const contactWaId = contact?.bsuid ?? contact?.username ?? contact?.wa_id ?? message.from;
@@ -528,6 +534,56 @@ export class WebhookService {
                        ?? null,
       contactCreated,
     }).catch((err) => this.logger.error(`InboundPipeline failed conv=${conversation.id}`, err?.message ?? err));
+  }
+
+  /**
+   * Puts a customer's emoji on the message they reacted to.
+   *
+   * An empty emoji is how WhatsApp says the reaction was taken off. The same person
+   * only has one reaction on a message, so a new one replaces theirs.
+   */
+  private async applyReaction(
+    identity: { tenantId: string; businessId: string },
+    message: WAMessage,
+  ): Promise<void> {
+    const targetWaId = message.reaction?.message_id;
+    const emoji = (message.reaction?.emoji ?? '').trim();
+    if (!targetWaId) return;
+
+    const target = await this.prisma.message.findFirst({
+      where:  { waMessageId: targetWaId, tenantId: identity.tenantId },
+      select: { id: true, conversationId: true, metadata: true },
+    });
+    if (!target) {
+      this.logger.warn(`Reaction ${message.id} names a message we do not have (${targetWaId})`);
+      return;
+    }
+
+    const meta = (target.metadata && typeof target.metadata === 'object' && !Array.isArray(target.metadata))
+      ? { ...(target.metadata as Record<string, unknown>) }
+      : {};
+    const existing = Array.isArray(meta.reactions)
+      ? (meta.reactions as { from?: string; emoji?: string }[])
+      : [];
+    const next = existing.filter((r) => r?.from !== message.from);
+    if (emoji) next.push({ from: message.from, emoji, at: new Date().toISOString() });
+    meta.reactions = next;
+
+    await this.prisma.message.update({
+      where: { id: target.id },
+      data:  { metadata: meta as any },
+    });
+    await this.prisma.conversation.update({
+      where: { id: target.conversationId },
+      data:  {
+        lastMessageAt:      new Date(),
+        lastMessagePreview: (emoji ? `Reacted ${emoji}` : 'Removed a reaction').slice(0, 100),
+      },
+    });
+
+    void this.events.messageUpdated(target.id, { metadata: meta });
+    void this.events.conversationUpdated(target.conversationId);
+    this.logger.log(`Reaction ${emoji || '(removed)'} on ${targetWaId}`);
   }
 
   /** Text stored as message.content — caption only, null for uncaptioned media. */
