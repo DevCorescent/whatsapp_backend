@@ -75,6 +75,13 @@ export class TemplatesService {
     const limit = Math.min(200, query.limit ?? 20);
     const skip  = (page - 1) * limit;
 
+    // A Graph error on create used to be stored as Rejected. Meta never reviewed those
+    // templates — they have no id — so they are drafts, and the reason stays on the row.
+    await this.prisma.messageTemplate.updateMany({
+      where: { tenantId: scope.tenantId, businessId: scope.businessId, status: 'REJECTED', waTemplateId: null },
+      data:  { status: 'DRAFT' },
+    });
+
     const where: any = { tenantId: scope.tenantId, businessId: scope.businessId };
     if (query.status)   where.status   = query.status;
     if (query.category) where.category = query.category;
@@ -236,8 +243,6 @@ export class TemplatesService {
         ...writableFields(data),
         variables:       data.variables,
         headerVariables: data.headerVariables,
-        status:          'PENDING',   // needs re-approval after edit
-        waTemplateId:    undefined,   // reset WA id
       },
     });
   }

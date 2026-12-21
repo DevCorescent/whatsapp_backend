@@ -304,6 +304,49 @@ export class WebhookService {
    * never counts them as a recipient, instead of sending, being refused, and recording a
    * failure against the number's reputation.
    */
+  /**
+   * Meta's review result for a template. This is the only place a template becomes
+   * Rejected: the event names a template that already exists. A create that failed
+   * with "Invalid parameter" never arrives here, because Meta did not create it.
+   */
+  async processTemplateStatus(wabaId: string, value: any): Promise<void> {
+    const event = (value?.event ?? '').toUpperCase();
+    const status = ({
+      APPROVED: 'APPROVED',
+      REJECTED: 'REJECTED',
+      PENDING: 'PENDING',
+      PENDING_DELETION: 'PENDING',
+      PAUSED: 'DISABLED',
+      DISABLED: 'DISABLED',
+      FLAGGED: 'PENDING',
+      REINSTATED: 'APPROVED',
+    } as Record<string, string>)[event];
+    if (!status) return;
+
+    const waTemplateId = value.message_template_id != null ? String(value.message_template_id) : null;
+    const reason = value.reason && value.reason !== 'NONE' ? value.reason : null;
+    const data = {
+      status,
+      rejectionReason: status === 'REJECTED' ? (reason ?? 'Rejected by Meta') : null,
+      lastSyncedAt: new Date(),
+      ...(waTemplateId ? { waTemplateId } : {}),
+    };
+
+    const byId = waTemplateId
+      ? await this.prisma.messageTemplate.updateMany({ where: { waTemplateId }, data })
+      : { count: 0 };
+    if (byId.count > 0 || !value.message_template_name) return;
+
+    await this.prisma.messageTemplate.updateMany({
+      where: {
+        name: value.message_template_name,
+        ...(value.message_template_language ? { language: value.message_template_language } : {}),
+        ...(wabaId ? { wabaId } : {}),
+      },
+      data,
+    });
+  }
+
   async processUserPreferences(value: WAChangeValue): Promise<void> {
     const phoneNumberId = value.metadata?.phone_number_id;
     const preferences = value.user_preferences ?? [];

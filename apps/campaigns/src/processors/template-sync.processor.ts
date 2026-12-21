@@ -37,10 +37,7 @@ export class TemplateSyncProcessor {
       const reason = template.wabaId
         ? "This template's WhatsApp account is no longer connected"
         : 'No WhatsApp number is connected to this workspace';
-      await this.prisma.messageTemplate.update({
-        where: { id: templateId },
-        data:  { status: 'REJECTED', rejectionReason: reason },
-      });
+      await this.markNotSubmitted(template, reason);
       this.logger.warn(`Template ${templateId} not submitted: ${reason}`);
       return;
     }
@@ -56,11 +53,9 @@ export class TemplateSyncProcessor {
     const spec = toSpec(template);
     const problems = validateTemplate(spec);
     if (problems.length) {
-      await this.prisma.messageTemplate.update({
-        where: { id: templateId },
-        data:  { status: 'REJECTED', rejectionReason: problems.join(' ') },
-      });
-      this.logger.warn(`Template ${templateId} not submitted: ${problems.join(' ')}`);
+      const reason = problems.join(' ');
+      await this.markNotSubmitted(template, reason);
+      this.logger.warn(`Template ${templateId} not submitted: ${reason}`);
       return;
     }
 
@@ -84,12 +79,13 @@ export class TemplateSyncProcessor {
       this.logger.log(`TemplateSyncProcessor ← status=${res.status} waTemplateId=${json?.id} metaStatus=${json?.status} error=${JSON.stringify(json?.error ?? null)}`);
 
       if (!res.ok) {
-        const reason = json?.error?.message ?? 'Unknown Meta error';
-        await this.prisma.messageTemplate.update({
-          where: { id: templateId },
-          data:  { status: 'REJECTED', rejectionReason: reason },
-        });
-        this.logger.error(`Template ${templateId} rejected: ${reason}`);
+        // A Graph error means WhatsApp never created the template. That is not a
+        // review rejection — Meta only rejects a template that exists and was read.
+        // "(#100) Invalid parameter" is this case: the request was refused, so there
+        // is nothing that can be rejected.
+        const reason = json?.error?.error_user_msg || json?.error?.message || 'WhatsApp did not accept this template.';
+        await this.markNotSubmitted(template, reason);
+        this.logger.error(`Template ${templateId} not submitted: ${reason}`);
         return;
       }
 
@@ -100,6 +96,7 @@ export class TemplateSyncProcessor {
           // The account it now lives in, so it is only offered for numbers that can send it.
           wabaId:       integration.whatsappBusinessId,
           status:       json.status ?? 'PENDING',
+          rejectionReason: null,
           lastSyncedAt: new Date(),
         },
       });
@@ -109,5 +106,23 @@ export class TemplateSyncProcessor {
       this.logger.error(`Template sync error for ${templateId}: ${err.message}`);
       throw err;
     }
+  }
+
+  /**
+   * The submission did not happen. A template Meta already has keeps the status Meta
+   * gave it; only a template with no Meta id goes back to a draft. Either way the
+   * reason is kept, and it is not recorded as a rejection.
+   */
+  private async markNotSubmitted(
+    template: { id: string; waTemplateId: string | null; status: string },
+    reason: string,
+  ) {
+    await this.prisma.messageTemplate.update({
+      where: { id: template.id },
+      data: {
+        status: template.waTemplateId ? template.status : 'DRAFT',
+        rejectionReason: reason.slice(0, 500),
+      },
+    });
   }
 }

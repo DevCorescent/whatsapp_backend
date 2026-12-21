@@ -76,6 +76,10 @@ export class WebhookController {
             await this.calls.process(change.value).catch(err =>
               this.logger.error(`Entry ${entry.id} calls processing error`, err),
             );
+          } else if (change.field === 'message_template_status_update') {
+            await this.webhookService.processTemplateStatus(entry.id, change.value).catch(err =>
+              this.logger.error(`Entry ${entry.id} template status error`, err),
+            );
           } else if (change.field === 'user_preferences') {
             // Someone turned marketing messages on or off. This arrives the moment they
             // do it, rather than when the next campaign tries and is rejected.
