@@ -36,6 +36,7 @@ const CMS_SECTIONS_META: Record<string, { label: string; description: string; wh
   newsletter:   { label: 'Newsletter',    description: 'The email sign-up band above the footer.',                                     collections: [] },
   footer:       { label: 'Footer',        description: 'Shown on every marketing page: description, link columns and social links.',   collections: ['group', 'trust', 'social'] },
   blog:         { label: 'Blog',          description: 'The articles on /blog. Turn an article off to hide it. Saving publishes it on the site.', collections: ['post'] },
+  pages:        { label: 'Other pages',   description: 'About, legal, careers, solutions and the other public pages.',                   collections: ['doc'] },
 };
 
 const CMS_SECTION_KEYS = Object.keys(CMS_SECTIONS_META);
