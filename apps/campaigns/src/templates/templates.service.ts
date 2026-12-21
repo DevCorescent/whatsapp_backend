@@ -81,6 +81,17 @@ export class TemplatesService {
       where: { tenantId: scope.tenantId, businessId: scope.businessId, status: 'REJECTED', waTemplateId: null },
       data:  { status: 'DRAFT' },
     });
+    // An approved template can still carry "Invalid parameter" from a create that failed
+    // before a later sync. Meta has the template, so that note no longer applies.
+    await this.prisma.messageTemplate.updateMany({
+      where: {
+        tenantId: scope.tenantId,
+        businessId: scope.businessId,
+        status: { in: ['APPROVED', 'PENDING', 'SUBMITTED'] },
+        rejectionReason: { not: null },
+      },
+      data: { rejectionReason: null },
+    });
 
     const where: any = { tenantId: scope.tenantId, businessId: scope.businessId };
     if (query.status)   where.status   = query.status;
@@ -537,6 +548,7 @@ export class TemplatesService {
             wabaId:          integration.whatsappBusinessId,
             waTemplateId:    t.id,
             status:          t.status,
+            rejectionReason: t.status === 'REJECTED' ? (t.rejected_reason ?? 'Rejected by Meta') : null,
             lastSyncedAt:    new Date(),
           },
           // Meta is the source of truth for an imported template, so refresh its
@@ -561,6 +573,7 @@ export class TemplatesService {
             wabaId:       integration.whatsappBusinessId,
             waTemplateId: t.id,
             status:       t.status,
+            rejectionReason: t.status === 'REJECTED' ? (t.rejected_reason ?? 'Rejected by Meta') : null,
             lastSyncedAt: new Date(),
           },
         });
