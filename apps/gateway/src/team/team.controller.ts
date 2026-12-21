@@ -24,6 +24,19 @@ export class TeamController {
     return this.svc.listTeam(scope);
   }
 
+  @Get('role-permissions')
+  rolePermissions(@CurrentTenant() scope: TenantScope) {
+    return this.svc.getWorkspaceRolePermissions(scope);
+  }
+
+  @Put('role-permissions')
+  saveRolePermissions(
+    @CurrentTenant() scope: TenantScope,
+    @Body('changes') changes: { role: string; permission: string; allowed: boolean | null }[],
+  ) {
+    return this.svc.setWorkspaceRolePermissions(scope, changes ?? []);
+  }
+
   @Post()
   invite(@CurrentTenant() scope: TenantScope, @Body() body: any) {
     return this.svc.inviteTeamMember(scope, body);

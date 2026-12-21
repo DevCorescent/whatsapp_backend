@@ -61,18 +61,33 @@ export class PermissionsService {
     if (!userId) this.roleCache.clear();
   }
 
-  /** Overrides for one role, shared by every user who holds it. */
-  private async roleOverridesFor(accountType: string, role: string): Promise<Map<string, boolean>> {
-    const key = `${accountType}:${role}`;
+  /** Platform role rows, then this workspace's own, which win where they disagree. */
+  async overridesFor(accountType: string, role: string, tenantId: string): Promise<Map<string, boolean>> {
+    return this.roleOverridesFor(accountType, role, tenantId);
+  }
+
+  /** Overrides for one role. Cached per workspace so one account's edits never leak into another. */
+  private async roleOverridesFor(accountType: string, role: string, tenantId: string): Promise<Map<string, boolean>> {
+    const key = `${tenantId}:${accountType}:${role}`;
     const cached = this.roleCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.overrides;
 
-    const rows = await this.prisma.rolePermission.findMany({
-      where:  { accountType: accountType as any, role: role as any },
-      select: { accountType: true, role: true, permission: true, allowed: true },
-    }).catch(() => []);
+    const [rows, settings] = await Promise.all([
+      this.prisma.rolePermission.findMany({
+        where:  { accountType: accountType as any, role: role as any },
+        select: { accountType: true, role: true, permission: true, allowed: true },
+      }).catch(() => []),
+      this.prisma.tenantSettings.findUnique({
+        where:  { tenantId },
+        select: { roleOverrides: true },
+      }).catch(() => null),
+    ]);
 
     const overrides = new Map(rows.map(r => [`${r.accountType}:${r.role}:${r.permission}`, r.allowed]));
+    const own = (settings?.roleOverrides as Record<string, Record<string, boolean>> | null)?.[role] ?? {};
+    for (const [permission, allowed] of Object.entries(own)) {
+      if (typeof allowed === 'boolean') overrides.set(`${accountType}:${role}:${permission}`, allowed);
+    }
     this.roleCache.set(key, { overrides, expiresAt: Date.now() + CACHE_TTL_MS });
     return overrides;
   }
@@ -102,7 +117,7 @@ export class PermissionsService {
         resellerType: user.tenant.resellerType ?? null,
       };
 
-      const roleOverrides = await this.roleOverridesFor(user.tenant.accountType, user.role);
+      const roleOverrides = await this.roleOverridesFor(user.tenant.accountType, user.role, user.tenantId);
       const userOverrides = new Map(user.userPermissions.map(p => [p.permission, p.allowed]));
 
       permissions = new Set(

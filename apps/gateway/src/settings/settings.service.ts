@@ -6,7 +6,7 @@ import {
   TenantScope, decryptSecret, encryptSecret, sanitizeWhatsAppToken, isMetaAccessToken,
   MessageRatesService, PermissionsService, PERMISSIONS, INVITABLE_ROLES, TEAM_ADMIN_ROLES,
   MailService, tenantBaseUrl,
-  accountCeiling, roleDefaults, resolvePermission, isInvitableRole,
+  accountCeiling, resolvePermission, isInvitableRole,
   parseSendError, classifySendError, isKnownSendError,
 } from '@lib/common';
 
@@ -1173,7 +1173,7 @@ export class SettingsService {
 
     const { accountType, resellerType } = await this.accountKind(scope.tenantId);
     const userOverrides = new Map(member.userPermissions.map(p => [p.permission, p.allowed]));
-    const roleOverrides = await this.roleOverrides(accountType, member.role);
+    const roleOverrides = await this.permissions.overridesFor(accountType, member.role, scope.tenantId);
     const ceiling = accountCeiling(accountType, resellerType) as readonly string[];
     const principal = { role: member.role, accountType, resellerType };
 
@@ -1181,7 +1181,7 @@ export class SettingsService {
     for (const p of PERMISSIONS) {
       if (!ceiling.includes(p)) continue; // outside the ceiling it is not grantable at all
       result[p] = {
-        roleDefault: (roleDefaults(member.role) as readonly string[]).includes(p),
+        roleDefault: resolvePermission(principal, p, roleOverrides, new Map()),
         override:    userOverrides.has(p) ? userOverrides.get(p)! : null,
         effective:   resolvePermission(principal, p, roleOverrides, userOverrides),
       };
@@ -1227,6 +1227,88 @@ export class SettingsService {
     return { success: true };
   }
 
+  /**
+   * What each role in this workspace can do, the same grid the platform shows,
+   * limited to this account. The owner is not in it: an account always has one, and
+   * they keep every permission so they cannot lock themselves out.
+   */
+  async getWorkspaceRolePermissions(scope: TenantScope) {
+    const { accountType, resellerType } = await this.accountKind(scope.tenantId);
+    const ceiling = accountCeiling(accountType, resellerType);
+    const roles = ['ADMIN', 'MANAGER', 'MARKETING_USER', 'AGENT'] as const;
+    const settings = await this.prisma.tenantSettings.findUnique({
+      where:  { tenantId: scope.tenantId },
+      select: { roleOverrides: true },
+    });
+    const stored = (settings?.roleOverrides as Record<string, Record<string, boolean>> | null) ?? {};
+
+    const matrix = [];
+    for (const role of roles) {
+      const platformOnly = await this.platformRoleOverrides(accountType, role);
+      const principal = { role, accountType, resellerType };
+      matrix.push({
+        role,
+        permissions: ceiling.map((permission) => ({
+          permission,
+          byDefault: resolvePermission(principal, permission, platformOnly, new Map()),
+          override:  typeof stored[role]?.[permission] === 'boolean' ? stored[role][permission] : null,
+        })),
+      });
+    }
+    return { permissions: ceiling, matrix };
+  }
+
+  async setWorkspaceRolePermissions(
+    scope: TenantScope,
+    changes: { role: string; permission: string; allowed: boolean | null }[],
+  ) {
+    if (!Array.isArray(changes) || !changes.length) return { success: true, updated: 0 };
+    if (changes.length > 300) throw new BadRequestException('Too many changes at once');
+
+    const { accountType, resellerType } = await this.accountKind(scope.tenantId);
+    const ceiling = new Set<string>(accountCeiling(accountType, resellerType));
+    const roles = new Set(['ADMIN', 'MANAGER', 'MARKETING_USER', 'AGENT']);
+
+    const settings = await this.prisma.tenantSettings.findUnique({
+      where:  { tenantId: scope.tenantId },
+      select: { roleOverrides: true },
+    });
+    const next: Record<string, Record<string, boolean>> = {
+      ...((settings?.roleOverrides as Record<string, Record<string, boolean>> | null) ?? {}),
+    };
+
+    for (const change of changes) {
+      if (!roles.has(change.role) || !ceiling.has(change.permission)) {
+        throw new BadRequestException('That permission cannot be set for this account');
+      }
+      if (change.allowed !== true && change.allowed !== false && change.allowed !== null) {
+        throw new BadRequestException('Each change must be allowed, denied, or default');
+      }
+      const bucket = { ...(next[change.role] ?? {}) };
+      if (change.allowed === null) delete bucket[change.permission];
+      else bucket[change.permission] = change.allowed;
+      if (Object.keys(bucket).length) next[change.role] = bucket;
+      else delete next[change.role];
+    }
+
+    await this.prisma.tenantSettings.upsert({
+      where:  { tenantId: scope.tenantId },
+      create: { tenantId: scope.tenantId, roleOverrides: next as object },
+      update: { roleOverrides: next as object },
+    });
+    this.permissions.invalidate();
+    return { success: true, updated: changes.length };
+  }
+
+  /** Platform role rows only, so the grid can show "default" as what the platform set. */
+  private async platformRoleOverrides(accountType: string, role: string) {
+    const rows = await this.prisma.rolePermission.findMany({
+      where:  { accountType: accountType as any, role: role as any },
+      select: { accountType: true, role: true, permission: true, allowed: true },
+    }).catch(() => []);
+    return new Map(rows.map(r => [`${r.accountType}:${r.role}:${r.permission}`, r.allowed]));
+  }
+
   /** The workspace's account kind, which sets the permission ceiling. */
   private async accountKind(tenantId: string) {
     const tenant = await this.prisma.tenant.findUnique({
@@ -1239,11 +1321,4 @@ export class SettingsService {
     };
   }
 
-  private async roleOverrides(accountType: string, role: string) {
-    const rows = await this.prisma.rolePermission.findMany({
-      where:  { accountType: accountType as any, role: role as any },
-      select: { accountType: true, role: true, permission: true, allowed: true },
-    }).catch(() => []);
-    return new Map(rows.map(r => [`${r.accountType}:${r.role}:${r.permission}`, r.allowed]));
-  }
 }

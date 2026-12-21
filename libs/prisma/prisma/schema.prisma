@@ -261,6 +261,10 @@ model TenantSettings {
   /// useful while payment is being set up, and the only way to stop it everywhere.
   walletEnabled        Boolean  @default(false)
 
+  /// This workspace's own grants and denials for each role, on top of the platform defaults.
+  /// Shape: { "AGENT": { "contacts.export": true } }. A missing key keeps the platform default.
+  roleOverrides        Json?
+
   tenant               Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@map("tenant_settings")
