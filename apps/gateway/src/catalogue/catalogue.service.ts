@@ -509,4 +509,146 @@ export class CatalogueService {
     this.logger.log(`Sent ${body.retailerIds.length} product(s) to conversation ${conversation.id}`);
     return { sent: true, waMessageId: json?.messages?.[0]?.id ?? null };
   }
+
+  /**
+   * Creates a product in the catalogue this number is pointed at.
+   * The product lives in Meta Commerce Manager; this is only the form for it.
+   */
+  async createProduct(scope: TenantScope, body: ProductWrite, integrationId?: string) {
+    const { row, token } = await this.integration(scope, integrationId);
+    if (!row.catalogId) {
+      throw new BadRequestException('No catalogue is connected to this number yet. Turn it on from WhatsApp numbers.');
+    }
+    const fields = this.productFields(body, { requireCode: true, fillUrl: true });
+    const json = await this.writeProduct(token, `${row.catalogId}/products`, fields);
+    return { id: String(json?.id ?? ''), retailerId: fields.retailer_id };
+  }
+
+  /** Updates a product that is already in this number's catalogue. The product code stays as it is. */
+  async updateProduct(scope: TenantScope, productId: string, body: ProductWrite, integrationId?: string) {
+    const id = productId.trim();
+    if (!/^\d+$/.test(id)) throw new BadRequestException('That product could not be found in this catalogue.');
+    const { row, token } = await this.integration(scope, integrationId);
+    if (!row.catalogId) {
+      throw new BadRequestException('No catalogue is connected to this number yet. Turn it on from WhatsApp numbers.');
+    }
+    const fields = this.productFields(body, { requireCode: false, fillUrl: false });
+    await this.writeProduct(token, id, fields);
+    return { id };
+  }
+
+  private productFields(body: ProductWrite, opts: { requireCode: boolean; fillUrl: boolean }): Record<string, string> {
+    const name = (body.name ?? '').trim();
+    if (!name) throw new BadRequestException('Give the product a name.');
+    if (name.length > 200) throw new BadRequestException('The name is too long. Keep it under 200 characters.');
+
+    const amount = Number(String(body.price ?? '').replace(/,/g, '').trim());
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Enter a price greater than zero, such as 499 or 499.50.');
+    }
+    if (amount > 10_000_000) throw new BadRequestException('That price is too large.');
+
+    const currency = (body.currency ?? 'INR').trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)) throw new BadRequestException('Currency should be a 3-letter code, such as INR.');
+
+    const image = (body.imageUrl ?? '').trim();
+    if (!image) throw new BadRequestException('Add a product image. Customers see it in the catalogue.');
+    if (!/^https:\/\/.+/i.test(image)) {
+      throw new BadRequestException('The image has to be a public https link. A file on your computer cannot be opened by WhatsApp.');
+    }
+
+    const link = (body.url ?? '').trim();
+    if (link && !/^https:\/\/.+/i.test(link)) {
+      throw new BadRequestException('The product link has to start with https://.');
+    }
+
+    const availability = (body.availability ?? 'in stock').trim().toLowerCase();
+    if (!['in stock', 'out of stock'].includes(availability)) {
+      throw new BadRequestException('Availability can be in stock or out of stock.');
+    }
+
+    const description = (body.description ?? '').trim();
+    if (description.length > 5000) throw new BadRequestException('The description is too long. Keep it under 5000 characters.');
+
+    const fields: Record<string, string> = {
+      name,
+      description: description || name,
+      availability,
+      condition: 'new',
+      // Meta stores the price in the smallest unit: 499.50 INR is 49950.
+      price: String(Math.round(amount * 100)),
+      currency,
+      image_url: image,
+    };
+    if (link) fields.url = link;
+    else if (opts.fillUrl) fields.url = image;
+
+    if (opts.requireCode) {
+      const raw = (body.retailerId ?? '').trim();
+      if (raw && !/^[A-Za-z0-9_-]{1,100}$/.test(raw)) {
+        throw new BadRequestException('The product code can only use letters, numbers, hyphens and underscores.');
+      }
+      const code = raw || name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 80);
+      const unique = code ? `${code}-${Date.now().toString(36)}`.slice(0, 100) : '';
+      if (!raw && !unique) throw new BadRequestException('Give the product a code made of letters and numbers.');
+      fields.retailer_id = raw || unique;
+    }
+    return fields;
+  }
+
+  private async writeProduct(token: string, path: string, fields: Record<string, string>) {
+    const res = await fetch(`https://graph.facebook.com/${WA_API_VERSION}/${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(fields),
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok) {
+      this.logger.warn(
+        `Could not write product ${path}: (#${json?.error?.code ?? '?'}) ${json?.error?.message ?? res.status}`,
+      );
+      throw new BadRequestException(productWriteError(json?.error));
+    }
+    return json;
+  }
+}
+
+interface ProductWrite {
+  name?: string;
+  price?: string | number;
+  currency?: string;
+  imageUrl?: string;
+  url?: string;
+  description?: string;
+  availability?: string;
+  retailerId?: string;
+}
+
+/** A refusal while saving a product, in words the person filling the form can use. */
+function productWriteError(err: { code?: number; message?: string; error_user_msg?: string; error_subcode?: number } | null | undefined): string {
+  const detail = (err?.error_user_msg || err?.message || '').trim();
+  const permission = err?.code === 10 || err?.code === 200
+    || /not been approved|permission|catalog management/i.test(detail);
+  if (err?.code === 190) {
+    return 'This number needs to be connected to Meta again before products can be added or edited.';
+  }
+  if (permission) {
+    return 'This token can show the catalogue, but it is not allowed to add or edit products. Generate a new token with catalog management ticked, and paste it on the number.';
+  }
+  if (/does not exist|unsupported post|unknown path/i.test(detail)) {
+    return 'That product is no longer in this catalogue. Refresh the page and open it again.';
+  }
+  if (/duplicate|already exists/i.test(detail)) {
+    return 'A product with this code already exists. Change the product code and save again.';
+  }
+  if (/image|picture|photo/i.test(detail)) {
+    return 'WhatsApp could not use that image. Use a public https link to a jpg or png. The link must open without a login.';
+  }
+  if (!detail) return 'WhatsApp did not save this product. Try again shortly.';
+  if (!/invalid parameter/i.test(detail)) return detail;
+  return 'WhatsApp refused this product. Check the name and price, and use an image that is a public https link.';
 }

@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Delete, Body, Query, UseGuards, HttpCode, HttpStatus,
+  Controller, Get, Post, Patch, Delete, Body, Query, Param, UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import {
@@ -61,6 +61,29 @@ export class CatalogueController {
   @ApiOperation({ summary: 'Disconnect the catalogue from a number' })
   disconnect(@CurrentTenant() scope: TenantScope, @Query('integrationId') integrationId?: string) {
     return this.svc.disconnect(scope, integrationId);
+  }
+
+  @Post('products')
+  @RequiresPermission('settings.manage')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Add a product to the connected catalogue' })
+  createProduct(
+    @CurrentTenant() scope: TenantScope,
+    @Body() body: { integrationId?: string; name?: string; price?: string | number; currency?: string; imageUrl?: string; url?: string; description?: string; availability?: string; retailerId?: string },
+  ) {
+    return this.svc.createProduct(scope, body ?? {}, body?.integrationId);
+  }
+
+  @Patch('products/:productId')
+  @RequiresPermission('settings.manage')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Edit a product in the connected catalogue' })
+  updateProduct(
+    @CurrentTenant() scope: TenantScope,
+    @Param('productId') productId: string,
+    @Body() body: { integrationId?: string; name?: string; price?: string | number; currency?: string; imageUrl?: string; url?: string; description?: string; availability?: string },
+  ) {
+    return this.svc.updateProduct(scope, productId, body ?? {}, body?.integrationId);
   }
 
   @Post('send')
