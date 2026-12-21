@@ -21,14 +21,24 @@ export class BillingService {
         orderBy: [{ sortOrder: 'asc' }, { priceMonthly: 'asc' }],
         take:    4,
       });
-      if (own.length) return { success: true, data: { plans: own } };
+      if (own.length) {
+        const platform = await this.prisma.tenant.findFirst({
+          where:  { accountType: 'PLATFORM' },
+          select: { settings: { select: { walletEnabled: true } } },
+        });
+        return { success: true, data: { plans: own, walletEnabled: platform?.settings?.walletEnabled === true } };
+      }
     }
     const plans = await this.prisma.plan.findMany({
       where:   { visibility: 'PUBLIC', isActive: true, resellerId: null },
       orderBy: [{ sortOrder: 'asc' }, { priceMonthly: 'asc' }],
       take:    4,
     });
-    return { success: true, data: { plans } };
+    const platform = await this.prisma.tenant.findFirst({
+      where:  { accountType: 'PLATFORM' },
+      select: { settings: { select: { walletEnabled: true } } },
+    });
+    return { success: true, data: { plans, walletEnabled: platform?.settings?.walletEnabled === true } };
   }
 
   /**
