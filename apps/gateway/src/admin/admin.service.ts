@@ -402,7 +402,7 @@ export class AdminService {
         },
       },
     });
-    if (!tenant) throw new NotFoundException('Tenant not found');
+    if (!tenant) throw new NotFoundException('Customer not found');
     // Mask the WA token — expose only whether one is set
     const hasWaApiKey = !!(tenant.settings as any)?.waAccessToken;
     return {
@@ -423,7 +423,7 @@ export class AdminService {
   ) {
     await this.guard(scope, 'platform.tenants.manage');
     const tenant = await this.prisma.tenant.findUnique({ where: { id } });
-    if (!tenant) throw new NotFoundException('Tenant not found');
+    if (!tenant) throw new NotFoundException('Customer not found');
 
     // Named rather than written straight through. The body used to reach the column of
     // whatever name it carried, so `parentId`, `slug` or `referredById` were all one
@@ -1118,7 +1118,7 @@ export class AdminService {
       include: { plan: { select: { displayName: true, priceMonthly: true } }, tenant: { select: { name: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    const header = 'tenantId,tenantName,plan,priceMonthly,createdAt';
+    const header = 'customerId,customerName,plan,priceMonthly,createdAt';
     const rows = subs.map(s =>
       `${s.tenantId},${s.tenant?.name ?? ''},${s.plan?.displayName ?? ''},${s.plan?.priceMonthly ?? 0},${s.createdAt.toISOString()}`,
     );
@@ -1232,8 +1232,8 @@ export class AdminService {
       '',
       '## Summary',
       'Metric,Value',
-      `Total Tenants,${data.tenants.total}`,
-      `New Tenants,${data.tenants.new}`,
+      `Total Customers,${data.tenants.total}`,
+      `New Customers,${data.tenants.new}`,
       `Total Messages,${data.messages.total}`,
       `Inbound Messages,${data.messages.inbound}`,
       `Outbound Messages,${data.messages.outbound}`,
@@ -1248,8 +1248,8 @@ export class AdminService {
       'Date,Messages',
       ...data.messages.daily.map(d => `${d.date},${d.count}`),
       '',
-      '## Top Tenants by Messages',
-      'Tenant Name,Slug,Messages',
+      '## Top Customers by Messages',
+      'Customer Name,Slug,Messages',
       ...data.topTenants.map(t => `"${t.tenantName}",${t.slug},${t.messages}`),
     ];
 

@@ -57,7 +57,7 @@ export class PlanFeatureGuard implements CanActivate {
 
     const req = ctx.switchToHttp().getRequest();
     const tenantId: string | undefined = req.user?.tenantId;
-    if (!tenantId) throw new ForbiddenException('No tenant');
+    if (!tenantId) throw new ForbiddenException('No customer');
 
     const plan = await this.planFor(tenantId);
 

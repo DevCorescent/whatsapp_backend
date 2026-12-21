@@ -336,7 +336,7 @@ export class LeadsService {
     const stage = await this.prisma.pipelineStage.findFirst({
       where: { id: body.stageId, tenantId: scope.tenantId },
     });
-    if (!stage) throw new BadRequestException('Stage not found or does not belong to tenant');
+    if (!stage) throw new BadRequestException('Stage not found or does not belong to this customer');
 
     const score = 0;
     const lead = await this.prisma.lead.create({
@@ -464,7 +464,7 @@ export class LeadsService {
       const stage = await this.prisma.pipelineStage.findFirst({
         where: { id: body.stageId, tenantId: scope.tenantId },
       });
-      if (!stage) throw new BadRequestException('Stage not found or does not belong to tenant');
+      if (!stage) throw new BadRequestException('Stage not found or does not belong to this customer');
       data.stageId = body.stageId;
       nextStageName = stage.name;
       if (stage.outcome === 'WON' || stage.outcome === 'LOST') {

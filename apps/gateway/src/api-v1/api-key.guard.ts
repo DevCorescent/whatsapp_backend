@@ -36,7 +36,7 @@ export class ApiKeyGuard implements CanActivate {
     const business = await this.prisma.business.findFirst({
       where: { tenantId: settings.tenantId },
     });
-    if (!business) throw new UnauthorizedException('No business found for this tenant');
+    if (!business) throw new UnauthorizedException('No business found for this customer');
 
     // Attach scope to request (same shape as JWT scope)
     req.user = {

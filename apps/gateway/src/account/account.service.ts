@@ -47,7 +47,7 @@ export class AccountService {
         select:  { id: true, name: true },
       }),
     ]);
-    if (!tenant) throw new NotFoundException('Tenant not found');
+    if (!tenant) throw new NotFoundException('Customer not found');
     return { categoryId: tenant.categoryId, category: tenant.category, categories };
   }
 
