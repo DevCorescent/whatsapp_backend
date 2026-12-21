@@ -2297,7 +2297,68 @@ export class AdminService {
         metadata: { allowed },
       },
     });
+    this.permissions.invalidate();
     return { success: true };
+  }
+
+  /**
+   * Every cell the admin changed, written in one transaction.
+   *
+   * The matrix used to save on each click. A session of edits was dozens of round trips
+   * to the database, and the page waited on every one of them. The screen now keeps the
+   * clicks and sends them here once.
+   */
+  async setPermissionOverrides(
+    scope: TenantScope,
+    body: { accountType: string; changes: { role: string; permission: string; allowed: boolean | null }[] },
+  ) {
+    await this.guard(scope, 'platform.staff.manage');
+    const changes = Array.isArray(body.changes) ? body.changes : [];
+    if (!changes.length) return { success: true, updated: 0 };
+    if (changes.length > 300) throw new BadRequestException('Too many changes at once');
+    if (body.accountType !== 'CLIENT' && body.accountType !== 'RESELLER') {
+      throw new BadRequestException('Unknown account type');
+    }
+    const roles = new Set(['TENANT_OWNER', 'ADMIN', 'MANAGER', 'MARKETING_USER', 'AGENT']);
+    const ceiling = accountCeiling(body.accountType, 'WHITE_LABEL') as readonly string[];
+
+    await this.prisma.$transaction(async (tx) => {
+      const db = tx as any;
+      for (const change of changes) {
+        const { role, permission, allowed } = change;
+        if (!roles.has(role) || !PERMISSIONS.includes(permission as any)) {
+          throw new BadRequestException('Unknown permission');
+        }
+        if (allowed === true && !ceiling.includes(permission)) {
+          throw new BadRequestException(`${permission} can never be granted to ${body.accountType.toLowerCase()} accounts`);
+        }
+        if (allowed !== true && allowed !== false && allowed !== null) {
+          throw new BadRequestException('Each change must be allowed, denied, or default');
+        }
+        if (allowed === null) {
+          await db.rolePermission.deleteMany({ where: { accountType: body.accountType, role, permission } });
+        } else {
+          await db.rolePermission.upsert({
+            where:  { accountType_role_permission: { accountType: body.accountType, role, permission } },
+            create: { accountType: body.accountType, role, permission, allowed },
+            update: { allowed },
+          });
+        }
+      }
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        tenantId: scope.tenantId,
+        userId:   scope.userId,
+        action:   'PERMISSION_CHANGED',
+        resource: 'role_permission',
+        resourceId: body.accountType,
+        metadata: { changes },
+      },
+    });
+    this.permissions.invalidate();
+    return { success: true, updated: changes.length };
   }
 
   // ── Tenant Subscription ───────────────────────────────────────────────────────

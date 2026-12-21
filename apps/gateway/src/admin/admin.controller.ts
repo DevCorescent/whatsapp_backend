@@ -507,12 +507,19 @@ export class AdminController {
   }
 
   @Put('permissions')
-  @ApiOperation({ summary: 'Set a role permission override (super admin)' })
+  @ApiOperation({ summary: 'Save role permission overrides in one write (super admin)' })
   setPermission(
     @CurrentTenant() scope: TenantScope,
-    @Body() body: { accountType: string; role: string; permission: string; allowed: boolean | null },
+    @Body() body: {
+      accountType: string;
+      role?: string;
+      permission?: string;
+      allowed?: boolean | null;
+      changes?: { role: string; permission: string; allowed: boolean | null }[];
+    },
   ) {
-    return this.svc.setPermissionOverride(scope, body);
+    if (Array.isArray(body.changes)) return this.svc.setPermissionOverrides(scope, body as any);
+    return this.svc.setPermissionOverride(scope, body as any);
   }
 
   // ── Tenant Subscription ───────────────────────────────────────────────────────
