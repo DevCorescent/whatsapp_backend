@@ -37,6 +37,21 @@ function plainCatalogueError(err: { code?: number; message?: string } | null | u
   }
 }
 
+/** Meta's review of the item on WhatsApp, in one word the page can filter on. */
+function whatsAppReview(p: Record<string, unknown>): Pick<CatalogueProduct, 'review' | 'reviewLabel'> {
+  const caps = Array.isArray(p.capability_to_review_status) ? p.capability_to_review_status : [];
+  const wa = caps.find((c) => String((c as { key?: string })?.key ?? '').toUpperCase() === 'WHATSAPP') as
+    { value?: string } | undefined;
+  const raw = String(wa?.value || p.review_status || '').toLowerCase();
+  switch (raw) {
+    case 'approved': return { review: 'approved', reviewLabel: 'Approved' };
+    case 'pending':  return { review: 'pending', reviewLabel: 'Pending' };
+    case 'rejected': return { review: 'rejected', reviewLabel: 'Rejected' };
+    case 'outdated': return { review: 'outdated', reviewLabel: 'Reviewing again' };
+    default:         return { review: 'not_reviewed', reviewLabel: 'Not reviewed' };
+  }
+}
+
 interface NamedCatalogue {
   id: string;
   name: string | null;
@@ -52,6 +67,9 @@ export interface CatalogueProduct {
   availability: string | null;
   imageUrl: string | null;
   url: string | null;
+  /** WhatsApp's own review of this item. Customers only see `approved`. */
+  review: 'approved' | 'pending' | 'rejected' | 'outdated' | 'not_reviewed';
+  reviewLabel: string;
 }
 
 /**
@@ -408,7 +426,7 @@ export class CatalogueService {
     }
 
     const params = new URLSearchParams({
-      fields: 'id,retailer_id,name,description,price,currency,availability,image_url,url',
+      fields: 'id,retailer_id,name,description,price,currency,availability,image_url,url,review_status,capability_to_review_status',
       limit:  '50',
     });
     if (query.after) params.set('after', query.after);
@@ -440,6 +458,7 @@ export class CatalogueService {
       availability: (p.availability as string) ?? null,
       imageUrl:     (p.image_url as string) ?? null,
       url:          (p.url as string) ?? null,
+      ...whatsAppReview(p),
     }));
 
     return { products, next: json?.paging?.cursors?.after ?? null, catalogId: row.catalogId };
