@@ -130,6 +130,8 @@ export interface EngineAction {
   template?: { templateName?: string; language?: string; headerVar?: string; bodyVars?: string[] };
   /** The interactive payload and its plain-text fallback, for a menu action. */
   menu?: { interactive: Record<string, unknown>; text: string; mode: "buttons" | "list" };
+  /** A file sent with a message, by public URL. */
+  media?: { url: string; kind: "image" | "video" | "document" | "audio" };
   /** What a side-effect node did, for the preview and the run log. */
   effect?: { summary: string };
 }
@@ -390,7 +392,15 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
         if (d.typingDelay && d.typingDelay > 0) {
           actions.push({ type: "typing", nodeId: node.id, seconds: d.typingDelay });
         }
-        actions.push({ type: "message", nodeId: node.id, text: renderTemplate(d.text, variables) });
+        const mediaUrl = d.mediaUrl?.trim();
+        actions.push({
+          type: "message",
+          nodeId: node.id,
+          text: renderTemplate(d.text, variables),
+          media: mediaUrl
+            ? { url: renderTemplate(mediaUrl, variables), kind: d.mediaType ?? "image" }
+            : undefined,
+        });
         currentId = nextNodeId(doc, node.id);
         break;
       }
@@ -565,6 +575,10 @@ export async function runFlowStep(doc: FlowDocument, opts: RunOptions = {}): Pro
         return { actions, variables, menuChoice, stoppedAtNodeId: node.id, awaitingQuestionId: node.id, status: "awaiting_input", handoff: false };
       }
       case "menu": {
+        const menuData = node.data as MenuNodeData;
+        if (menuData.typingDelay && menuData.typingDelay > 0) {
+          actions.push({ type: "typing", nodeId: node.id, seconds: menuData.typingDelay });
+        }
         // Arriving at a menu is a fresh ask: the attempt counter belongs to the
         // last menu, not this one, and carrying it over would fail a customer on
         // their first look at a screen they have never seen.

@@ -154,6 +154,8 @@ export interface MenuNodeData {
   prompt?: string;
   /** Small print under the options. WhatsApp shows it greyed. */
   footer?: string;
+  /** Seconds to wait before this menu is sent, so it does not arrive on top of the previous message. */
+  typingDelay?: number;
   options?: MenuOption[];
 
   /**

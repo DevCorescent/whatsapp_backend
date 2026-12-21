@@ -1255,6 +1255,11 @@ export class InboundPipelineService {
     // Send every outbound action to the customer and keep a copy in the thread.
     let sentCount = 0;
     for (const action of result.actions) {
+      if (action.type === 'typing' || action.type === 'delay') {
+        const seconds = Math.min(30, Math.max(0, Number(action.seconds) || 0));
+        if (seconds > 0) await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+        continue;
+      }
       if (creds && action.type === 'menu' && action.menu) {
         try {
           const sent = await this.sendInteractive(creds, contact.phone, action.menu.interactive);
@@ -1274,6 +1279,36 @@ export class InboundPipelineService {
             sentCount += 1;
           } catch (err2: any) {
             this.logger.error(`Flow ${flow.id} could not send its menu at all: ${err2?.message ?? err2}`);
+          }
+        }
+        continue;
+      }
+      if (creds && action.type === 'message' && action.media?.url) {
+        try {
+          const sent = await this.sendMedia(creds, contact.phone, action.media.kind, action.media.url, action.text);
+          await this.persistBotMessage(conversation, {
+            type: action.media.kind.toUpperCase(),
+            content: action.text || null,
+            mediaUrl: action.media.url,
+            waMessageId: sent?.messages?.[0]?.id ?? null,
+            metadata: { flowId: flow.id },
+          });
+          sentCount += 1;
+        } catch (err: any) {
+          this.logger.error(
+            `Flow ${flow.id} failed to send media from node ${action.nodeId}: ${err?.message ?? err}`,
+          );
+          if (action.text) {
+            try {
+              const sent = await this.sendText(creds, contact.phone, action.text);
+              await this.persistBotMessage(conversation, {
+                type: 'TEXT', content: action.text, waMessageId: sent?.messages?.[0]?.id ?? null,
+                metadata: { flowId: flow.id },
+              });
+              sentCount += 1;
+            } catch (err2: any) {
+              this.logger.error(`Flow ${flow.id} failed to send the caption too: ${err2?.message ?? err2}`);
+            }
           }
         }
         continue;
@@ -1524,7 +1559,13 @@ export class InboundPipelineService {
   /** Saves an automated outbound (AI or flow) into the thread and pushes it to agents. */
   private async persistBotMessage(
     conversation: { id: string; tenantId: string; businessId: string },
-    msg: { type: 'TEXT' | 'INTERACTIVE'; content: string; waMessageId: string | null; metadata?: Record<string, unknown> },
+    msg: {
+      type: 'TEXT' | 'INTERACTIVE' | 'IMAGE' | 'VIDEO' | 'AUDIO' | 'DOCUMENT';
+      content: string | null;
+      mediaUrl?: string | null;
+      waMessageId: string | null;
+      metadata?: Record<string, unknown>;
+    },
   ): Promise<void> {
     const saved = await this.prisma.message.create({
       data: {
@@ -1535,6 +1576,7 @@ export class InboundPipelineService {
         status:         'SENT',
         type:           msg.type,
         content:        msg.content,
+        mediaUrl:       msg.mediaUrl ?? null,
         waMessageId:    msg.waMessageId,
         metadata:       msg.metadata as any,
         isAiGenerated:  true,
@@ -1666,6 +1708,27 @@ export class InboundPipelineService {
         method:  'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creds.apiKey}` },
         body:    JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body: text } }),
+      },
+    );
+    if (!res.ok) throw new Error(`Meta ${res.status}: ${await res.text()}`);
+    return res.json();
+  }
+
+  private async sendMedia(
+    creds: WACreds,
+    to: string,
+    kind: 'image' | 'video' | 'document' | 'audio',
+    link: string,
+    caption?: string,
+  ): Promise<any> {
+    const body: Record<string, string> = { link };
+    if (caption && kind !== 'audio') body.caption = caption;
+    const res = await fetch(
+      `https://graph.facebook.com/${WA_API_VERSION}/${creds.phoneNumberId}/messages`,
+      {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creds.apiKey}` },
+        body:    JSON.stringify({ messaging_product: 'whatsapp', to, type: kind, [kind]: body }),
       },
     );
     if (!res.ok) throw new Error(`Meta ${res.status}: ${await res.text()}`);
