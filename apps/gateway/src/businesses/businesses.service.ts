@@ -16,7 +16,10 @@ export class BusinessesService {
 
   async list(scope: TenantScope) {
     const rows = await this.prisma.business.findMany({
-      where:   { tenantId: scope.tenantId },
+      // A delete only marks the business inactive. Leaving those rows in the list made
+      // a finished delete look like it had failed, and the next click was then refused
+      // because the remaining one is the last active business.
+      where:   { tenantId: scope.tenantId, status: { not: 'INACTIVE' } },
       orderBy: { createdAt: 'asc' },
       include: { _count: { select: { whatsappIntegrations: true } } },
     });
@@ -97,11 +100,16 @@ export class BusinessesService {
     });
     if (!existing) throw new NotFoundException('Business not found');
 
-    const activeCount = await this.prisma.business.count({
-      where: { tenantId: scope.tenantId, status: { not: 'INACTIVE' } },
-    });
-    if (activeCount <= 1) {
-      throw new ForbiddenException('Cannot delete the last active business');
+    // Removing one that is already inactive does not take away the last working
+    // business, so that click is allowed. The refusal is only for the last one
+    // that is still in use.
+    if (existing.status !== 'INACTIVE') {
+      const activeCount = await this.prisma.business.count({
+        where: { tenantId: scope.tenantId, status: { not: 'INACTIVE' }, id: { not: id } },
+      });
+      if (activeCount < 1) {
+        throw new ForbiddenException('Cannot delete the last active business');
+      }
     }
 
     return this.prisma.business.update({
