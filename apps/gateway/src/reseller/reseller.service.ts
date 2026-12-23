@@ -74,8 +74,17 @@ export class ResellerService {
     const trialing = (clientsAll as any[]).filter((c: any) => c.subscription?.status === 'TRIALING').length;
 
     const code    = ownerUser?.inviteCode ?? tenant.id.slice(-8);
-    const baseUrl = process.env.FRONTEND_URL ?? 'http://localhost:3000';
-    const link    = `${baseUrl}/register?ref=${code}`;
+    const brand   = await this.prisma.whiteLabelConfig.findUnique({
+      where:  { tenantId: scope.tenantId },
+      select: { domain: true, subdomain: true },
+    });
+    const root    = process.env.PLATFORM_ROOT_DOMAIN ?? null;
+    const baseUrl = brand?.domain
+      ? `https://${brand.domain}`
+      : brand?.subdomain && root
+        ? `https://${brand.subdomain}.${root}`
+        : (process.env.FRONTEND_URL ?? 'http://localhost:3000');
+    const link    = `${baseUrl.replace(/\/$/, '')}/register?ref=${code}`;
 
     const wl = tenant.resellerType === 'WHITE_LABEL';
     const permissions = [
@@ -367,7 +376,10 @@ export class ResellerService {
     const slug           = await this.uniqueSlug(baseSlug);
 
     const trialDays = Math.max(0, data.trialDays ?? 0);
-    const periodEnd = new Date(Date.now() + Math.max(trialDays, 30) * 86_400_000);
+    // A 14-day trial has to end in 14 days. Taking the larger of the trial and 30
+    // stretched every trial out to a month, so the screen said the trial ran until
+    // the first renewal date.
+    const periodEnd = new Date(Date.now() + (trialDays > 0 ? trialDays : 30) * 86_400_000);
 
     const { user } = await this.prisma.$transaction(async (tx) => {
       const tenant = await tx.tenant.create({
@@ -405,6 +417,8 @@ export class ResellerService {
         },
       });
 
+      await tx.business.create({ data: { tenantId: tenant.id, name: data.name, slug } });
+
       await tx.wallet.upsert({
         where:  { tenantId: tenant.id },
         create: { tenantId: tenant.id, balanceMinor: 0 },
@@ -414,7 +428,16 @@ export class ResellerService {
       return { tenant, user };
     });
 
-    return { owner: { email: user.email }, tempPassword, emailSent: false };
+    const smtp = await this.prisma.tenantSettings.findUnique({
+      where:  { tenantId: scope.tenantId },
+      select: { smtpHost: true },
+    });
+    return {
+      owner: { email: user.email },
+      tempPassword,
+      emailSent: false,
+      emailReason: smtp?.smtpHost ? 'send_failed' : 'smtp_missing',
+    };
   }
 
   async getClient(scope: TenantScope, clientId: string) {

@@ -356,6 +356,7 @@ export class AdminService {
       clients:        t._count.children,
       category:       t.category?.name ?? null,
       plan:           t.subscription?.plan?.displayName ?? null,
+      subscriptionStatus: t.subscription?.status ?? null,
       users:          t._count.users,
       contacts:       t._count.contacts,
       leads:          t._count.leads,
@@ -729,7 +730,10 @@ export class AdminService {
     // that list to decide what to charge saw every private tier as "no single owner".
     return this.prisma.plan.findMany({
       orderBy: [{ sortOrder: 'asc' }, { priceMonthly: 'asc' }],
-      include: { ownerTenant: { select: { id: true, name: true, slug: true } } },
+      include: {
+        ownerTenant: { select: { id: true, name: true, slug: true } },
+        _count: { select: { subscriptions: { where: { status: { in: ['ACTIVE', 'TRIALING'] } } } } },
+      },
     });
   }
 
@@ -1055,15 +1059,18 @@ export class AdminService {
     const subscriptions = await this.prisma.subscription.findMany({
       include: {
         plan:   { select: { name: true, displayName: true, priceMonthly: true } },
-        tenant: { select: { name: true } },
+        tenant: { select: { name: true, accountType: true, isActive: true } },
       },
       orderBy: { createdAt: 'asc' },
     });
 
     const ACTIVE = ['ACTIVE', 'TRIALING'];
-    const active = subscriptions.filter(s => ACTIVE.includes(s.status));
+    const active = subscriptions.filter(s =>
+      ACTIVE.includes(s.status) && s.tenant?.accountType !== 'PLATFORM' && s.tenant?.isActive !== false,
+    );
     const mrr    = active.reduce((sum, s) => sum + (s.plan?.priceMonthly ?? 0), 0);
-    const arpu   = active.length > 0 ? Math.round(mrr / active.length) : 0;
+    const customers = new Set(active.map(s => s.tenantId));
+    const arpu   = customers.size > 0 ? Math.round(mrr / customers.size) : 0;
 
     // Monthly MRR: a subscription is live in a month if it started before month end
     // and hasn't been cancelled before month start

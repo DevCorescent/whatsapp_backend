@@ -157,7 +157,32 @@ export class BillingService {
       where:   { tenantId: scope.tenantId },
       include: { plan: true },
     });
-    if (!sub) throw new NotFoundException('Subscription not found');
+    if (!sub) {
+      // A reseller has no subscription of their own. Throwing here made the billing
+      // page say the plan was missing and that invoices had failed to load.
+      return {
+        success: true,
+        planId: null,
+        planName: null,
+        priceMonthly: 0,
+        status: null,
+        renewsAt: null,
+        cancelAtPeriodEnd: false,
+        trialEndsAt: null,
+        hasStripe: false,
+        hasRazorpay: false,
+        invoices: [],
+        grace: null,
+        usage: {
+          contacts:  { label: 'Contacts', used: 0, limit: 0 },
+          agents:    { label: 'Agents', used: 0, limit: 0 },
+          messages:  { label: 'Messages sent this period', used: 0, limit: 0 },
+          campaigns: { label: 'Campaigns this period', used: 0, limit: 0 },
+          storage:   { label: 'Storage (MB)', used: 0, limit: 0 },
+          ai:        { label: 'AI credits', used: 0, limit: 0, extra: 0 },
+        },
+      };
+    }
 
     // Messages, campaigns, storage and AI credits were all reported as a flat zero —
     // not "we don't track this" but the number 0 next to a real allowance, so every

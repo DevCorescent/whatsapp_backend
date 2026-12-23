@@ -207,6 +207,13 @@ export class AuthService {
       }),
     ]);
 
+    // The team page reads this. It used to be written only when the live socket
+    // connected, so a normal sign-in still showed "Never".
+    void this.prisma.user.update({
+      where: { id: user.id },
+      data:  { lastLoginAt: new Date() },
+    }).catch(() => undefined);
+
     const payload: JwtPayload = {
       sub:        user.id,
       tenantId:   user.tenantId,

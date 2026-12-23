@@ -99,8 +99,15 @@ export class SettingsService {
   // ── Combined settings (matches Next.js /api/settings GET/PATCH) ──────────────
 
   async getSettings(scope: TenantScope) {
-    const [biz, ts] = await Promise.all([
-      this.getBusiness(scope),
+    const tenant = await this.prisma.tenant.findUnique({
+      where:  { id: scope.tenantId },
+      select: { name: true, slug: true, domain: true, logo: true },
+    });
+    const biz = await this.prisma.business.findFirst({
+      where:   { tenantId: scope.tenantId, ...(scope.businessId ? { id: scope.businessId } : {}) },
+      orderBy: { createdAt: 'asc' },
+    });
+    const [ts] = await Promise.all([
       this.prisma.tenantSettings.findUnique({
         where:  { tenantId: scope.tenantId },
         select: {
@@ -112,12 +119,20 @@ export class SettingsService {
 
     // Social links are stored inside aiInstructions under a socialLinks key
     // (no dedicated metadata field exists on Business or TenantSettings).
-    const aiInstr = (biz as any).aiInstructions as Record<string, unknown> | null | undefined;
+    const aiInstr = (biz as any)?.aiInstructions as Record<string, unknown> | null | undefined;
     const sl      = (aiInstr?.socialLinks ?? {}) as Record<string, string>;
 
     return {
-      name:               biz.name,
-      timezone:           (ts as any)?.timezone ?? (biz as any).timezone,
+      // The form reads tenant.name. A missing wrapper left the field blank even
+      // when the account already had a name, so it showed the placeholder instead.
+      name:               biz?.name || tenant?.name || '',
+      tenant: {
+        name:   tenant?.name || biz?.name || '',
+        slug:   tenant?.slug ?? '',
+        domain: tenant?.domain ?? '',
+        logo:   tenant?.logo ?? biz?.logo ?? undefined,
+      },
+      timezone:           (ts as any)?.timezone ?? (biz as any)?.timezone,
       businessHoursStart: (ts as any)?.businessHoursStart ?? null,
       businessHoursEnd:   (ts as any)?.businessHoursEnd ?? null,
       businessDays:       (ts as any)?.businessDays ?? null,
@@ -128,17 +143,17 @@ export class SettingsService {
       // The password itself never comes back; the form only needs to know one is stored
       // so it can leave the field blank without clearing what is saved.
       smtpPassSet:        Boolean((ts as any)?.smtpPass),
-      logo:               (biz as any).logoUrl,
-      autoReply:          (biz as any).autoReply,
-      autoReplyDelay:     (biz as any).autoReplyDelay,
-      offHoursMessage:    (biz as any).offHoursMessage,
-      aiEnabled:          (biz as any).aiEnabled,
-      aiModel:            (biz as any).aiModel,
-      aiSystemPrompt:     (biz as any).aiSystemPrompt,
-      aiPersonality:      (biz as any).aiPersonality,
-      aiResponseTone:     (biz as any).aiResponseTone,
-      aiTemperature:      (biz as any).aiTemperature,
-      aiMaxTokens:        (biz as any).aiMaxTokens,
+      logo:               (biz as any)?.logoUrl,
+      autoReply:          (biz as any)?.autoReply,
+      autoReplyDelay:     (biz as any)?.autoReplyDelay,
+      offHoursMessage:    (biz as any)?.offHoursMessage,
+      aiEnabled:          (biz as any)?.aiEnabled,
+      aiModel:            (biz as any)?.aiModel,
+      aiSystemPrompt:     (biz as any)?.aiSystemPrompt,
+      aiPersonality:      (biz as any)?.aiPersonality,
+      aiResponseTone:     (biz as any)?.aiResponseTone,
+      aiTemperature:      (biz as any)?.aiTemperature,
+      aiMaxTokens:        (biz as any)?.aiMaxTokens,
       socialLinks: {
         facebook:  sl.facebook  ?? '',
         instagram: sl.instagram ?? '',
