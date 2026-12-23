@@ -939,7 +939,12 @@ export class AdminService {
     await this.guard(scope, 'platform.tenants.view');
 
     const now = new Date();
-    const thirtyDaysAgo  = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    // Same window as Reports → Last 30 days. That screen counts from UTC midnight
+    // thirty days ago through the end of today. A rolling "now minus 30×24h" started
+    // later the same morning, so the dashboard was short by whatever was sent then.
+    const thirtyDaysAgo = new Date(new Date(now.getTime() - 30 * 86_400_000).toISOString().slice(0, 10));
+    const endOfToday = new Date(now);
+    endOfToday.setHours(23, 59, 59, 999);
     const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
 
@@ -959,7 +964,7 @@ export class AdminService {
       this.prisma.tenant.count({ where: CUSTOMERS }),
       this.prisma.tenant.count({ where: { ...CUSTOMERS, isActive: true } }),
       this.prisma.user.count({ where: { role: { not: 'SUPER_ADMIN' } } }),
-      this.prisma.message.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
+      this.prisma.message.count({ where: { createdAt: { gte: thirtyDaysAgo, lte: endOfToday } } }),
       this.prisma.tenant.count({ where: { ...CUSTOMERS, createdAt: { gte: thisMonthStart } } }),
       this.prisma.tenant.count({ where: { ...CUSTOMERS, createdAt: { gte: lastMonthStart, lt: thisMonthStart } } }),
       this.prisma.subscription.findMany({
