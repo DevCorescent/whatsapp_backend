@@ -55,6 +55,9 @@ model Tenant {
   templates            MessageTemplate[]
   notifications        Notification[]
   payments             Payment[]
+  paymentGateways      PaymentGateway[]
+  paymentOrders        PaymentOrder[]
+  withdrawals          Withdrawal[]
   pipelineStages       PipelineStage[]
   customPlans          Plan[]                    @relation("CustomPlans")
   resellerPlans        Plan[]                    @relation("ResellerPlans")
@@ -1076,6 +1079,9 @@ model Payment {
   /// "subscription" | "plan_change" | "renewal"
   purpose           String
   planId            String?
+  /// The white-label reseller whose own account took the money; null = the platform's.
+  /// Platform revenue must leave these out.
+  collectorId       String?
   createdAt         DateTime            @default(now())
   tenant            Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   commission        ResellerCommission?
@@ -1188,6 +1194,79 @@ model AiCreditPack {
   updatedAt  DateTime @updatedAt
 
   @@map("ai_credit_packs")
+}
+
+/// A merchant account: the platform's (on the PLATFORM tenant), or a white-label
+/// reseller's own, which their clients pay into.
+model PaymentGateway {
+  id            String   @id @default(cuid())
+  tenantId      String
+  /// "razorpay" | "stripe"
+  provider      String
+  /// Razorpay's public Key ID. Unused for Stripe.
+  keyId         String?
+  /// Both secrets are stored encrypted and never sent to a browser.
+  secret        String
+  webhookSecret String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider])
+  @@map("payment_gateways")
+}
+
+/// One attempt to pay: what was being bought, for how much, and into whose account.
+/// Written before the payment window opens, so what is handed over is decided by this
+/// row and never by what the browser says was bought.
+model PaymentOrder {
+  id                String    @id @default(cuid())
+  tenantId          String
+  /// The reseller being paid; null = the platform.
+  collectorId       String?
+  gatewayId         String?
+  provider          String
+  providerOrderId   String    @unique
+  providerPaymentId String?
+  /// "plan" | "renewal" | "plan_change" | "wallet_topup" | "ai_credits"
+  purpose           String
+  amountMinor       Int
+  currency          String    @default("inr")
+  details           Json      @default("{}")
+  /// CREATED → PAID, or HELD when the reseller's wallet could not cover what was bought.
+  status            String    @default("CREATED")
+  createdAt         DateTime  @default(now())
+  paidAt            DateTime?
+  tenant            Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([collectorId, status, paidAt])
+  @@index([tenantId, createdAt])
+  @@map("payment_orders")
+}
+
+/// A reseller asking for earned commission to be paid out. The amount leaves the wallet
+/// when it is requested and comes back if the request is rejected.
+model Withdrawal {
+  id            String    @id @default(cuid())
+  tenantId      String
+  amountMinor   Int
+  /// { method: "upi", name, upiId } or { method: "bank", name, accountNumber, ifsc }
+  payTo         Json
+  /// "REQUESTED" | "PAID" | "REJECTED"
+  status        String    @default("REQUESTED")
+  /// The bank's transaction reference (UTR), once paid.
+  reference     String?
+  note          String?
+  requestedById String?
+  decidedById   String?
+  createdAt     DateTime  @default(now())
+  decidedAt     DateTime?
+  tenant        Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([status, createdAt])
+  @@map("withdrawals")
 }
 
 model Wallet {

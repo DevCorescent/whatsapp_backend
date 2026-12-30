@@ -1,10 +1,10 @@
 import {
-  Controller, Get, Post, Put, Patch, Body, Query, Headers, Req,
+  Controller, Get, Post, Body, Query,
   UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard, CurrentTenant, TenantScope, PermissionGuard, RequiresPermission } from '@lib/common';
-import { BillingService } from '../../../../apps/billing/src/billing.service';
+import { BillingService, type PayWith, type PaymentResult } from '../../../../apps/billing/src/billing.service';
 
 /**
  * Gateway billing proxy — forwards all /billing/* routes to BillingService
@@ -50,34 +50,33 @@ export class GatewayBillingController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @ApiOperation({ summary: 'Checkout a plan' })
-  checkout(@CurrentTenant() scope: TenantScope, @Body('planId') planId: string) {
-    return this.svc.checkout(scope, planId);
+  checkout(@CurrentTenant() scope: TenantScope, @Body('planId') planId: string, @Body() pay: PayWith) {
+    return this.svc.checkout(scope, planId, pay);
   }
 
   @Post('renew')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @ApiOperation({ summary: 'Create a payment order to renew the current plan early' })
-  renewSubscription(@CurrentTenant() scope: TenantScope) {
-    return this.svc.createRenewalOrder(scope);
+  renewSubscription(@CurrentTenant() scope: TenantScope, @Body() pay: PayWith) {
+    return this.svc.createRenewalOrder(scope, pay);
   }
 
-  @Post('verify-payment')
+  @Get('methods')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionGuard)
-  @ApiOperation({ summary: 'Verify Razorpay payment' })
-  verifyPayment(
-    @CurrentTenant() scope: TenantScope,
-    @Body() body: {
-      razorpay_order_id:   string;
-      razorpay_payment_id: string;
-      razorpay_signature:  string;
-      planId?:             string;
-      planChangeId?:       string;
-      renewSubscription?:  boolean;
-    },
-  ) {
-    return this.svc.verifyRazorpayPayment(scope, body);
+  @ApiOperation({ summary: 'How this account can pay (Razorpay, Stripe, or neither)' })
+  paymentMethods(@CurrentTenant() scope: TenantScope) {
+    return this.svc.paymentMethods(scope);
+  }
+
+  @Post('confirm')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @ApiOperation({ summary: 'Confirm a payment with the provider and hand over what was bought' })
+  confirmPayment(@CurrentTenant() scope: TenantScope, @Body() body: PaymentResult) {
+    return this.svc.confirmPayment(scope, body);
   }
 
   @Post('cancel')
@@ -100,16 +99,15 @@ export class GatewayBillingController {
   getPlanChangeQuote(
     @CurrentTenant() scope: TenantScope,
     @Query('planId') planId: string,
-    @Query('cycle') cycle?: string,
   ) {
-    return this.svc.getPlanChangeQuote(scope, planId, cycle);
+    return this.svc.getPlanChangeQuote(scope, planId);
   }
 
   @Post('change')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionGuard)
-  checkoutPlanChange(@CurrentTenant() scope: TenantScope, @Body('planChangeId') id: string) {
-    return this.svc.checkoutPlanChange(scope, id);
+  changePlan(@CurrentTenant() scope: TenantScope, @Body('planId') planId: string, @Body() pay: PayWith) {
+    return this.svc.changePlan(scope, planId, pay);
   }
 
   @Get('ai-credits')
@@ -124,42 +122,8 @@ export class GatewayBillingController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @ApiOperation({ summary: 'Start paying for a pack of extra AI credits' })
-  createAiCreditOrder(@CurrentTenant() scope: TenantScope, @Body('packId') packId: string) {
-    return this.svc.createAiCreditOrder(scope, packId);
-  }
-
-  @Put('ai-credits/order')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, PermissionGuard)
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Hand over the credits once Razorpay confirms the payment' })
-  confirmAiCreditOrder(
-    @CurrentTenant() scope: TenantScope,
-    @Body() body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
-  ) {
-    return this.svc.verifyAiCreditPayment(scope, body);
-  }
-
-  @Post('razorpay/order')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, PermissionGuard)
-  createRazorpayOrder(
-    @CurrentTenant() scope: TenantScope,
-    @Body('amountMinor') amountMinor: number,
-    @Body('currency') currency?: string,
-  ) {
-    return this.svc.createRazorpayOrder(scope, amountMinor, currency);
-  }
-
-  @Post('stripe/checkout')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, PermissionGuard)
-  createStripeCheckout(
-    @CurrentTenant() scope: TenantScope,
-    @Body('planId') planId: string,
-    @Body('billingCycle') billingCycle: 'MONTHLY' | 'ANNUAL',
-  ) {
-    return this.svc.createStripeCheckout(scope, planId, billingCycle ?? 'MONTHLY');
+  createAiCreditOrder(@CurrentTenant() scope: TenantScope, @Body('packId') packId: string, @Body() pay: PayWith) {
+    return this.svc.createAiCreditOrder(scope, packId, pay);
   }
 
   @Post('portal')

@@ -8,7 +8,7 @@ import { PrismaModule } from '@lib/prisma';
 import {
   RealtimeModule, StorageModule, NotificationsCoreModule, MessageRatesModule, CampaignHaltModule,
   WalletModule as WalletCoreModule, PermissionsModule, SuppressionModule, LlmModule, HandoverModule,
-  MailModule, sharedBullClients,
+  MailModule, PaymentGatewaysModule, sharedBullClients,
 } from '@lib/common';
 
 // Core
@@ -113,6 +113,7 @@ import { CallsModule }        from './calls/calls.module';
     NotificationsCoreModule,
     MessageRatesModule,
     WalletCoreModule,
+    PaymentGatewaysModule,
     PermissionsModule,
     SuppressionModule,
     CampaignHaltModule,

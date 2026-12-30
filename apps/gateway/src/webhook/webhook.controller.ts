@@ -130,31 +130,16 @@ export class GatewayWebhookController {
     return this.pipeline.triggerWebhookFlow(token, body);
   }
 
-  // ── POST: Razorpay payment webhook ────────────────────────────────────────
-  @Post('razorpay')
+  // ── POST: a connected Razorpay or Stripe account ──────────────────────────
+  @Post('pay/:gatewayId')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Razorpay payment webhook' })
-  async handleRazorpay(
+  @ApiOperation({ summary: 'Payment webhook for one connected gateway' })
+  async handlePayment(
     @Req() req: Request & { rawBody?: Buffer },
-    @Headers('x-razorpay-signature') sig: string,
+    @Param('gatewayId') gatewayId: string,
+    @Headers('x-razorpay-signature') razorpay?: string,
+    @Headers('stripe-signature') stripe?: string,
   ) {
-    const rawBody = req.rawBody
-      ? req.rawBody.toString('utf8')
-      : JSON.stringify(req.body);
-    return this.billing.handleRazorpayWebhook(rawBody, sig ?? '');
-  }
-
-  // ── POST: Stripe payment webhook ──────────────────────────────────────────
-  @Post('stripe')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Stripe payment webhook' })
-  async handleStripe(
-    @Req() req: Request & { rawBody?: Buffer },
-    @Headers('stripe-signature') sig: string,
-  ) {
-    const rawBody = req.rawBody
-      ? req.rawBody.toString('utf8')
-      : JSON.stringify(req.body);
-    return this.billing.handleStripeWebhook(rawBody, sig ?? '');
+    return this.billing.handlePaymentWebhook(gatewayId, req.rawBody?.toString('utf8') ?? '', razorpay ?? stripe ?? '');
   }
 }

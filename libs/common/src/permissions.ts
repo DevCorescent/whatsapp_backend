@@ -40,7 +40,7 @@ const CLIENT_FEATURES: Permission[] = [
 ];
 const ACCOUNT_ADMIN: Permission[] = ['users.manage', 'billing.manage', 'settings.manage'];
 const RESELLER_FEATURES: Permission[] = [
-  'reseller.clients.view', 'reseller.clients.manage', 'reseller.plans.manage', 'reseller.commissions.view',
+  'reseller.clients.view', 'reseller.clients.manage', 'reseller.commissions.view',
 ];
 
 export function accountCeiling(
@@ -52,7 +52,7 @@ export function accountCeiling(
     case 'RESELLER': return [
       ...RESELLER_FEATURES,
       ...ACCOUNT_ADMIN,
-      ...(resellerType === 'WHITE_LABEL' ? (['whitelabel.manage'] as Permission[]) : []),
+      ...(resellerType === 'WHITE_LABEL' ? (['whitelabel.manage', 'reseller.plans.manage'] as Permission[]) : []),
     ];
     default: return [...CLIENT_FEATURES, ...ACCOUNT_ADMIN];
   }

@@ -1,7 +1,41 @@
 import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope, MessageRatesService, AI_CREDIT_PACKS, aiCreditPack } from '@lib/common';
-import { nextRenewalPeriod } from './renewal-period';
+import {
+  TenantScope, MessageRatesService, AI_CREDIT_PACKS, aiCreditPack, PaymentGatewaysService,
+  tenantBaseUrl, brandHostWhere, normalizeHost, earnCommission,
+} from '@lib/common';
+import type { PaymentOrder, Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import { nextRenewalPeriod, type BillingCycle } from './renewal-period';
+import { periodBoughtBy, planPriceMinor, quoteChange, unusedValueMinor } from './proration';
+
+export type PaymentPurpose = 'plan' | 'renewal' | 'plan_change' | 'wallet_topup' | 'ai_credits';
+
+/** How somebody chose to pay, and the address they are on so Stripe can send them back. */
+export interface PayWith { provider?: string; origin?: string }
+
+export interface PaymentResult {
+  razorpay_order_id?:   string;
+  razorpay_payment_id?: string;
+  razorpay_signature?:  string;
+  stripe_session?:      string;
+}
+
+interface OrderDetails {
+  planId?: string; billingCycle?: BillingCycle; planChangeId?: string; packId?: string; credits?: number;
+}
+
+/** Where Stripe returns the customer to after each kind of payment. */
+const RETURN_PATH: Record<PaymentPurpose, string> = {
+  plan: '/billing/plans', renewal: '/billing/plans', plan_change: '/billing/plans',
+  wallet_topup: '/wallet', ai_credits: '/billing',
+};
+
+type Tx = Prisma.TransactionClient;
+type PaidOrder = Pick<PaymentOrder, 'id' | 'tenantId' | 'provider' | 'purpose' | 'amountMinor'>;
+
+/** The reseller's wallet cannot cover what their client just bought. */
+class ResellerWalletShort extends Error {}
 
 @Injectable()
 export class BillingService {
@@ -10,6 +44,7 @@ export class BillingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly rates:  MessageRatesService,
+    private readonly gateways: PaymentGatewaysService,
   ) {}
 
   // ── Plans ──────────────────────────────────────────────────────────────────
@@ -53,13 +88,14 @@ export class BillingService {
   private async availablePlans(tenantId: string) {
     const tenant = await this.prisma.tenant.findUnique({
       where:  { id: tenantId },
-      select: { parentId: true },
+      select: { parentId: true, parent: { select: { resellerType: true } } },
     });
     return {
       isActive: true,
       OR: [
         { visibility: 'PUBLIC' as const, resellerId: null },
-        ...(tenant?.parentId ? [{ resellerId: tenant.parentId }] : []),
+        // An ordinary reseller sells the platform's plans; only a white-label one has its own.
+        ...(tenant?.parentId && tenant.parent?.resellerType === 'WHITE_LABEL' ? [{ resellerId: tenant.parentId }] : []),
         { ownerTenantId: tenantId },
       ],
     };
@@ -80,15 +116,13 @@ export class BillingService {
       orderBy: { sortOrder: 'asc' },
     });
 
-    const billingEnabled = !!(
-      process.env['RAZORPAY_KEY_ID']?.trim() &&
-      process.env['RAZORPAY_KEY_SECRET']?.trim()
-    );
-
-    const sub = await this.prisma.subscription.findUnique({
-      where:  { tenantId: scope.tenantId },
-      select: { planId: true, status: true },
-    });
+    const [methods, sub] = await Promise.all([
+      this.gateways.methodsFor(scope.tenantId),
+      this.prisma.subscription.findUnique({
+        where:  { tenantId: scope.tenantId },
+        select: { planId: true, status: true, currentPeriodEnd: true },
+      }),
+    ]);
 
     return {
       success: true,
@@ -96,7 +130,10 @@ export class BillingService {
         plans,
         currentPlanId: sub?.planId ?? null,
         status:        sub?.status ?? 'FREE',
-        billingEnabled,
+        /** The period is over, so the current plan can be bought again. */
+        lapsed:        sub ? !this.isRunning(sub) : false,
+        billingEnabled: methods.length > 0,
+        paymentsNote:   methods.length ? null : await this.gateways.unavailableReason(scope.tenantId),
       },
     };
   }
@@ -276,7 +313,7 @@ export class BillingService {
 
   // ── Unified checkout ───────────────────────────────────────────────────────
 
-  async checkout(scope: TenantScope, planId: string) {
+  async checkout(scope: TenantScope, planId: string, pay: PayWith = {}) {
     // Only a plan this account may be on. A plan id is guessable, and a plan priced for
     // one customer — possibly at nothing — must not be reachable by anyone else.
     const plan = await this.planFor(scope.tenantId, planId);
@@ -303,234 +340,322 @@ export class BillingService {
       return { orderId: null, assigned: true };
     }
 
-    // Paid plan — create Razorpay order
-    const razorpayKeyId  = process.env['RAZORPAY_KEY_ID'];
-    const razorpaySecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!razorpayKeyId || !razorpaySecret) throw new BadRequestException('Razorpay not configured');
-
-    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString('base64');
-    const res = await fetch('https://api.razorpay.com/v1/orders', {
-      method:  'POST',
-      headers: { Authorization: `Basic ${authHeader}`, 'Content-Type': 'application/json' },
-      body:    JSON.stringify({
-        amount:   price * 100,
-        currency: 'INR',
-        receipt:  `plan-${scope.tenantId}-${Date.now()}`,
-        notes:    { tenantId: scope.tenantId, planId },
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new BadRequestException(`Razorpay error: ${err}`);
-    }
-
-    const order = await res.json() as any;
-    return {
-      orderId:  order.id,
-      amount:   order.amount,
-      currency: (order.currency as string).toUpperCase(),
-      keyId:    razorpayKeyId,
-      planName: (plan as any).displayName ?? plan.name,
-    };
+    return this.startPayment(scope, {
+      purpose: 'plan', amountMinor: planPriceMinor(plan, 'MONTHLY'),
+      description: plan.displayName ?? plan.name,
+      details: { planId, billingCycle: 'MONTHLY' },
+    }, pay);
   }
 
-  async createRenewalOrder(scope: TenantScope) {
+  async createRenewalOrder(scope: TenantScope, pay: PayWith = {}) {
     const sub = await this.prisma.subscription.findUnique({
       where: { tenantId: scope.tenantId },
       include: { plan: true },
     });
     if (!sub?.plan) throw new NotFoundException('Subscription not found');
-    if (sub.currentPeriodEnd <= new Date() || ['EXPIRED', 'PAST_DUE'].includes(sub.status)) {
+    if (!this.isRunning(sub)) {
       throw new BadRequestException('This plan has expired. Choose a plan to subscribe again.');
     }
 
-    const price = Number(sub.billingCycle === 'ANNUAL' ? sub.plan.priceAnnual : sub.plan.priceMonthly);
-    if (price <= 0) throw new BadRequestException('Free plans do not need an early renewal');
+    const amountMinor = planPriceMinor(sub.plan, sub.billingCycle);
+    if (amountMinor <= 0) throw new BadRequestException('Free plans do not need an early renewal');
 
-    const razorpayKeyId = process.env['RAZORPAY_KEY_ID'];
-    const razorpaySecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!razorpayKeyId || !razorpaySecret) throw new BadRequestException('Razorpay not configured');
+    return this.startPayment(scope, {
+      purpose: 'renewal', amountMinor,
+      description: sub.plan.displayName ?? sub.plan.name,
+      details: { planId: sub.planId, billingCycle: sub.billingCycle },
+    }, pay);
+  }
 
-    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString('base64');
-    const res = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: { Authorization: `Basic ${authHeader}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        amount: Math.round(price * 100),
-        currency: 'INR',
-        receipt: `renew-${scope.tenantId}-${Date.now()}`,
-        notes: {
-          tenantId: scope.tenantId,
-          planId: sub.planId,
-          kind: 'RENEWAL',
-          billingCycle: sub.billingCycle,
-        },
-      }),
+  private isRunning(sub: { status: string; currentPeriodEnd: Date }): boolean {
+    return ['ACTIVE', 'TRIALING'].includes(sub.status) && sub.currentPeriodEnd > new Date();
+  }
+
+  // ── Taking a payment ───────────────────────────────────────────────────────
+
+  /** The ways this account can pay. */
+  async paymentMethods(scope: TenantScope) {
+    const methods = await this.gateways.methodsFor(scope.tenantId);
+    return { methods, note: methods.length ? null : await this.gateways.unavailableReason(scope.tenantId) };
+  }
+
+  private async startPayment(
+    scope: TenantScope,
+    buy: { purpose: PaymentPurpose; amountMinor: number; description: string; details: OrderDetails },
+    pay: PayWith,
+  ) {
+    const account = await this.gateways.accountFor(scope.tenantId, pay.provider);
+    const id = randomUUID();
+    const order = await this.gateways.createOrder(account, {
+      reference:   id,
+      amountMinor: buy.amountMinor,
+      description: buy.description,
+      returnUrl:   `${await this.returnOrigin(scope.tenantId, pay.origin)}${RETURN_PATH[buy.purpose]}`,
     });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new BadRequestException(`Razorpay error: ${err}`);
-    }
-
-    const order = await res.json() as any;
+    await this.prisma.paymentOrder.create({
+      data: {
+        id, tenantId: scope.tenantId, collectorId: account.collectorId, gatewayId: account.gatewayId,
+        provider: account.provider, providerOrderId: order.providerOrderId,
+        purpose: buy.purpose, amountMinor: buy.amountMinor, details: buy.details as object,
+      },
+    });
     return {
-      orderId: order.id,
-      amount: order.amount,
-      currency: (order.currency as string).toUpperCase(),
-      keyId: razorpayKeyId,
-      planName: (sub.plan as any).displayName ?? sub.plan.name,
+      provider: account.provider,
+      orderId:  order.providerOrderId,
+      amount:   buy.amountMinor,
+      currency: 'INR',
+      /** Public by design. The secret stays on this side. */
+      keyId:    account.keyId,
+      url:      order.url,
+      description: buy.description,
     };
   }
 
-  // ── Verify Razorpay payment ────────────────────────────────────────────────
+  /**
+   * Stripe has to return people to the address they signed in on, or they land signed
+   * out. The browser says which, and it is believed only if it is one of ours.
+   */
+  private async returnOrigin(tenantId: string, origin?: string): Promise<string> {
+    const own = await tenantBaseUrl(this.prisma, tenantId);
+    if (!origin) return own;
+    let url: URL;
+    try { url = new URL(origin); } catch { return own; }
+    if (url.origin === new URL(own).origin) return own;
+    const where = url.protocol === 'https:'
+      ? brandHostWhere(normalizeHost(url.hostname), process.env['PLATFORM_ROOT_DOMAIN'])
+      : null;
+    const owners = [tenantId, await this.gateways.collectorFor(tenantId)].filter((id): id is string => Boolean(id));
+    const brand = where && await this.prisma.whiteLabelConfig.findFirst({
+      where: { ...where, tenantId: { in: owners } }, select: { id: true },
+    });
+    return brand ? url.origin : own;
+  }
 
-  async verifyRazorpayPayment(
-    scope: TenantScope,
-    body: {
-      razorpay_order_id:   string;
-      razorpay_payment_id: string;
-      razorpay_signature:  string;
-      planId?:             string;
-      planChangeId?:       string;
-      renewSubscription?:  boolean;
-    },
-  ) {
-    const crypto = await import('crypto');
-    const keySecret = process.env['RAZORPAY_KEY_SECRET'] ?? '';
-    const expected = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
-      .digest('hex');
+  /** The customer is back from paying: check with the provider, then hand over what was bought. */
+  async confirmPayment(scope: TenantScope, body: PaymentResult) {
+    const providerOrderId = body.stripe_session ?? body.razorpay_order_id;
+    if (!providerOrderId) throw new BadRequestException('Nothing to confirm.');
+    const order = await this.prisma.paymentOrder.findFirst({
+      where: { providerOrderId: String(providerOrderId), tenantId: scope.tenantId },
+    });
+    if (!order) throw new NotFoundException('That payment was not started from this account.');
 
-    if (expected !== body.razorpay_signature) {
-      throw new BadRequestException('Invalid payment signature');
+    if (order.status === 'CREATED') {
+      const account = await this.gateways.accountForOrder(order);
+      if (account.provider === 'razorpay') {
+        this.gateways.checkRazorpayCheckout(
+          account, order.providerOrderId, String(body.razorpay_payment_id ?? ''), String(body.razorpay_signature ?? ''),
+        );
+      }
+      const paymentId = await this.gateways.confirmPaid(account, order, body.razorpay_payment_id);
+      await this.fulfil(order.id, paymentId);
     }
 
-    if (body.planChangeId) {
-      const result = await this.checkoutPlanChange(scope, body.planChangeId);
-      return { applied: true, subscription: result };
+    const done = await this.prisma.paymentOrder.findUniqueOrThrow({ where: { id: order.id }, select: { status: true } });
+    return { purpose: order.purpose, held: done.status === 'HELD', amountMinor: order.amountMinor };
+  }
+
+  /**
+   * The same work, started by the provider, for when the browser was closed too soon.
+   */
+  async handlePaymentWebhook(gatewayId: string, rawBody: string, signature: string) {
+    const account = await this.gateways.accountById(gatewayId);
+    if (!account) throw new NotFoundException('Unknown payment gateway');
+
+    const event = this.gateways.readWebhook(account, rawBody, signature);
+    if (!event) return { ok: true };
+
+    // The same Razorpay or Stripe account may sell other things too, and those are none
+    // of our business.
+    const order = await this.prisma.paymentOrder.findFirst({
+      where: { providerOrderId: event.providerOrderId, gatewayId },
+    });
+    if (order?.status === 'CREATED') {
+      await this.fulfil(order.id, await this.gateways.confirmPaid(account, order, event.paymentId));
     }
+    return { ok: true };
+  }
 
-    if (body.renewSubscription) {
-      if (!body.planId) throw new BadRequestException('planId is required for renewal');
-      const alreadyApplied = await this.prisma.planRenewalPayment.findUnique({
-        where: { razorpayPaymentId: body.razorpay_payment_id },
-      });
-      if (alreadyApplied) {
-        if (alreadyApplied.tenantId !== scope.tenantId) {
-          throw new BadRequestException('This payment has already been applied');
-        }
-        return { applied: true, renewed: true, alreadyApplied: true };
-      }
-
-      const razorpayKeyId = process.env['RAZORPAY_KEY_ID'];
-      const razorpaySecret = process.env['RAZORPAY_KEY_SECRET'];
-      if (!razorpayKeyId || !razorpaySecret) throw new BadRequestException('Razorpay not configured');
-
-      const authHeader = Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString('base64');
-      const orderResponse = await fetch(
-        `https://api.razorpay.com/v1/orders/${encodeURIComponent(body.razorpay_order_id)}`,
-        { headers: { Authorization: `Basic ${authHeader}` }, cache: 'no-store' },
-      );
-      if (!orderResponse.ok) throw new BadRequestException('Unable to verify renewal order');
-      const order = await orderResponse.json() as {
-        amount: number;
-        currency: string;
-        status: string;
-        notes?: Record<string, string>;
-      };
-      const currentSubscription = await this.prisma.subscription.findUnique({
-        where: { tenantId: scope.tenantId },
-        include: { plan: true },
-      });
-      if (!currentSubscription?.plan || currentSubscription.planId !== body.planId) {
-        throw new BadRequestException('The active plan changed before renewal completed. Please try again.');
-      }
-      const renewalPrice = Number(
-        currentSubscription.billingCycle === 'ANNUAL'
-          ? currentSubscription.plan.priceAnnual
-          : currentSubscription.plan.priceMonthly,
-      );
-      if (
-        order.status !== 'paid' ||
-        order.currency !== 'INR' ||
-        order.amount !== Math.round(renewalPrice * 100) ||
-        order.notes?.tenantId !== scope.tenantId ||
-        order.notes?.planId !== body.planId ||
-        order.notes?.kind !== 'RENEWAL' ||
-        order.notes?.billingCycle !== currentSubscription.billingCycle
-      ) {
-        throw new BadRequestException('Payment does not match this subscription renewal');
-      }
-
-      try {
-        const sub = await this.prisma.$transaction(async (tx) => {
-          await tx.planRenewalPayment.create({
-            data: {
-              tenantId: scope.tenantId,
-              razorpayPaymentId: body.razorpay_payment_id,
-            },
-          });
-          await tx.$queryRaw`SELECT "tenantId" FROM "subscriptions" WHERE "tenantId" = ${scope.tenantId} FOR UPDATE`;
-          const current = await tx.subscription.findUnique({
-            where: { tenantId: scope.tenantId },
-          });
-          if (!current || current.planId !== body.planId || current.billingCycle !== order.notes?.billingCycle) {
-            throw new BadRequestException('The active plan changed before renewal completed. Please try again.');
-          }
-          const now = new Date();
-          const period = nextRenewalPeriod(current.currentPeriodEnd, current.billingCycle, now);
-          return tx.subscription.update({
-            where: { tenantId: scope.tenantId },
-            data: {
-              status: 'ACTIVE',
-              cancelAtPeriodEnd: false,
-              cancelledAt: null,
-              currentPeriodStart: current.currentPeriodEnd > now ? current.currentPeriodStart : period.startsAt,
-              currentPeriodEnd: period.endsAt,
-            },
-          });
+  /** Hand over a paid order, at most once however many times it is confirmed. */
+  private async fulfil(orderId: string, paymentId: string): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.paymentOrder.updateMany({
+          where: { id: orderId, status: { in: ['CREATED', 'HELD'] } },
+          data:  { status: 'PAID', providerPaymentId: paymentId, paidAt: new Date() },
         });
-        return { applied: true, renewed: true, subscription: sub };
-      } catch (err) {
-        if ((err as { code?: string })?.code === 'P2002') {
-          const payment = await this.prisma.planRenewalPayment.findUnique({
-            where: { razorpayPaymentId: body.razorpay_payment_id },
-          });
-          if (payment?.tenantId === scope.tenantId) {
-            return { applied: true, renewed: true, alreadyApplied: true };
+        if (!claimed.count) return;
+
+        const order = await tx.paymentOrder.findUniqueOrThrow({ where: { id: orderId } });
+        const details = order.details as OrderDetails;
+
+        if (order.purpose === 'wallet_topup' || order.purpose === 'ai_credits') {
+          if (order.collectorId) await this.chargeReseller(tx, { ...order, collectorId: order.collectorId });
+          if (order.purpose === 'wallet_topup') await this.creditWallet(tx, order, paymentId);
+          else {
+            await tx.subscription.update({
+              where: { tenantId: order.tenantId },
+              data:  { aiCreditsExtra: { increment: details.credits ?? 0 } },
+            });
           }
+        } else {
+          await this.applyPlanPayment(tx, order, details);
         }
-        throw err;
+
+        const payment = await tx.payment.create({
+          data: {
+            tenantId: order.tenantId, provider: order.provider, providerPaymentId: paymentId,
+            orderId: order.providerOrderId, amountMinor: order.amountMinor, currency: order.currency,
+            purpose: order.purpose, planId: details.planId ?? null, collectorId: order.collectorId,
+          },
+        });
+        if (!order.collectorId) await earnCommission(tx, payment);
+      }, { timeout: 15_000 });
+    } catch (err) {
+      if (!(err instanceof ResellerWalletShort)) throw err;
+      // The client has paid the reseller. Kept where the reseller can see it and release it.
+      await this.prisma.paymentOrder.updateMany({
+        where: { id: orderId, status: { in: ['CREATED', 'HELD'] } },
+        data:  { status: 'HELD', providerPaymentId: paymentId, paidAt: new Date() },
+      });
+      this.logger.warn(`Payment order ${orderId} held: the reseller's wallet cannot cover it`);
+    }
+  }
+
+  /**
+   * Message credit and AI credits cost the platform money, and a client who paid the
+   * reseller has paid the platform nothing. So they come out of the reseller's wallet,
+   * exactly as when a reseller transfers credit to a client by hand.
+   */
+  private async chargeReseller(tx: Tx, order: PaidOrder & { collectorId: string }) {
+    const taken = await tx.wallet.updateMany({
+      where: { tenantId: order.collectorId, balanceMinor: { gte: order.amountMinor } },
+      data:  { balanceMinor: { decrement: order.amountMinor } },
+    });
+    if (!taken.count) throw new ResellerWalletShort();
+    const [wallet, client] = await Promise.all([
+      tx.wallet.findUniqueOrThrow({ where: { tenantId: order.collectorId }, select: { balanceMinor: true } }),
+      tx.tenant.findUniqueOrThrow({ where: { id: order.tenantId }, select: { name: true } }),
+    ]);
+    await tx.walletTransaction.create({
+      data: {
+        tenantId: order.collectorId, type: 'TRANSFER_OUT', amountMinor: -order.amountMinor,
+        balanceAfterMinor: wallet.balanceMinor,
+        description: `${order.purpose === 'ai_credits' ? 'AI credits' : 'Wallet top-up'} bought by ${client.name}`,
+        referenceType: 'client_payment', referenceId: order.id, idempotencyKey: `client-payment:${order.id}`,
+      },
+    });
+  }
+
+  private async creditWallet(tx: Tx, order: PaidOrder, paymentId: string) {
+    const wallet = await tx.wallet.upsert({
+      where:  { tenantId: order.tenantId },
+      create: { tenantId: order.tenantId, balanceMinor: order.amountMinor },
+      update: { balanceMinor: { increment: order.amountMinor } },
+    });
+    await tx.walletTransaction.create({
+      data: {
+        tenantId: order.tenantId, type: 'TOPUP', amountMinor: order.amountMinor,
+        balanceAfterMinor: wallet.balanceMinor,
+        description: `${order.provider === 'stripe' ? 'Stripe' : 'Razorpay'} payment ${paymentId}`,
+        referenceType: `${order.provider}_payment`, referenceId: paymentId,
+        idempotencyKey: `${order.provider}:${paymentId}`,
+      },
+    });
+  }
+
+  private async applyPlanPayment(tx: Tx, order: PaidOrder, details: OrderDetails) {
+    await tx.$queryRaw`SELECT "tenantId" FROM "subscriptions" WHERE "tenantId" = ${order.tenantId} FOR UPDATE`;
+    const now = new Date();
+    const sub = await tx.subscription.findUnique({ where: { tenantId: order.tenantId }, include: { plan: true } });
+    const running = sub ? this.isRunning(sub) : false;
+    const cycle = details.billingCycle ?? sub?.billingCycle ?? 'MONTHLY';
+    const paidFor = { status: 'ACTIVE' as const, cancelAtPeriodEnd: false, cancelledAt: null, trialEndsAt: null };
+
+    const change = order.purpose === 'plan_change' && details.planChangeId
+      ? await tx.planChange.findFirst({ where: { id: details.planChangeId, tenantId: order.tenantId } })
+      : null;
+    if (change) await tx.planChange.update({ where: { id: change.id }, data: { status: 'APPLIED', appliedAt: now } });
+
+    const targetId = change?.toPlanId ?? details.planId;
+    if (!targetId) throw new BadRequestException('This payment does not name a plan.');
+
+    if (sub && change && running && sub.planId === change.fromPlanId
+        && sub.currentPeriodEnd.getTime() === change.resultPeriodEnd.getTime()) {
+      await tx.subscription.update({ where: { tenantId: order.tenantId }, data: { ...paidFor, planId: targetId } });
+      return;
+    }
+
+    // More of the plan they are already on: the time goes on the end.
+    if (sub && !change && running && sub.planId === targetId && sub.billingCycle === cycle) {
+      const { endsAt } = nextRenewalPeriod(sub.currentPeriodEnd, cycle, now);
+      await tx.subscription.update({ where: { tenantId: order.tenantId }, data: { ...paidFor, currentPeriodEnd: endsAt } });
+      return;
+    }
+
+    // Priced against a subscription that has since moved on. Granting it as quoted would
+    // let a cheap order, paid late, buy an expensive plan; so what they paid, plus what
+    // was still unused, buys time at the plan's real rate. A late renewal keeps the plan
+    // they are on now.
+    if (sub && order.purpose !== 'plan') {
+      const target = order.purpose === 'renewal' && running
+        ? sub.plan
+        : await tx.plan.findUniqueOrThrow({ where: { id: targetId } });
+      if (planPriceMinor(target, sub.billingCycle) > 0) {
+        const unused = running && sub.status === 'ACTIVE'
+          ? unusedValueMinor(sub.plan, { cycle: sub.billingCycle, periodStart: sub.currentPeriodStart, periodEnd: sub.currentPeriodEnd, now })
+          : 0;
+        const { periodEnd } = periodBoughtBy(order.amountMinor + unused, target, sub.billingCycle, now);
+        await tx.subscription.update({
+          where: { tenantId: order.tenantId },
+          data:  { ...paidFor, planId: target.id, currentPeriodStart: now, currentPeriodEnd: periodEnd },
+        });
+        return;
       }
     }
 
-    if (body.planId) {
-      const planId = body.planId;
-      const sub = await this.prisma.subscription.upsert({
-        where:  { tenantId: scope.tenantId },
-        create: {
-          tenantId:           scope.tenantId,
-          planId,
-          status:             'ACTIVE',
-          currentPeriodStart: new Date(),
-          currentPeriodEnd:   new Date(Date.now() + 30 * 86400000),
-        },
-        update: {
-          planId,
-          status:             'ACTIVE',
-          cancelAtPeriodEnd:  false,
-          cancelledAt:        null,
-          currentPeriodStart: new Date(),
-          currentPeriodEnd:   new Date(Date.now() + 30 * 86400000),
-        },
-      });
-      return { applied: true, subscription: sub };
-    }
+    const fresh = {
+      ...paidFor, planId: targetId, billingCycle: cycle, currentPeriodStart: now,
+      currentPeriodEnd: nextRenewalPeriod(now, cycle, now).endsAt, aiCreditsUsed: 0, aiTokensUsed: 0,
+    };
+    await tx.subscription.upsert({
+      where:  { tenantId: order.tenantId },
+      create: { tenantId: order.tenantId, ...fresh },
+      update: fresh,
+    });
+  }
 
-    throw new BadRequestException('planId or planChangeId required');
+  // ── What a reseller's clients have paid them ───────────────────────────────
+
+  async receivedPayments(resellerId: string, query: { page?: number; limit?: number }) {
+    const page  = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(200, Math.max(1, Number(query.limit) || 20));
+    const where = { collectorId: resellerId, status: { in: ['PAID', 'HELD'] } };
+    const [rows, total] = await Promise.all([
+      this.prisma.paymentOrder.findMany({
+        where, orderBy: { paidAt: 'desc' }, skip: (page - 1) * limit, take: limit,
+        select: {
+          id: true, provider: true, providerPaymentId: true, purpose: true, amountMinor: true,
+          status: true, paidAt: true, tenant: { select: { id: true, name: true } },
+        },
+      }),
+      this.prisma.paymentOrder.count({ where }),
+    ]);
+    return { payments: rows, total, page, limit };
+  }
+
+  /** Try a held payment again, once the reseller has added credit. */
+  async releaseHeldPayment(resellerId: string, orderId: string) {
+    const order = await this.prisma.paymentOrder.findFirst({
+      where: { id: orderId, collectorId: resellerId, status: 'HELD' },
+    });
+    if (!order?.providerPaymentId) throw new NotFoundException('That payment is not waiting to be released.');
+    await this.fulfil(order.id, order.providerPaymentId);
+    const after = await this.prisma.paymentOrder.findUniqueOrThrow({ where: { id: order.id }, select: { status: true } });
+    if (after.status === 'HELD') {
+      throw new BadRequestException(`Your wallet needs at least ₹${(order.amountMinor / 100).toFixed(2)} to release this payment.`);
+    }
+    return { ok: true };
   }
 
   // ── Subscription ───────────────────────────────────────────────────────────
@@ -617,133 +742,68 @@ export class BillingService {
     });
   }
 
-  async getPlanChangeQuote(scope: TenantScope, toPlanId: string, billingCycle?: string) {
-    const sub = await this.prisma.subscription.findUnique({
-      where:   { tenantId: scope.tenantId },
-      include: { plan: true },
+  /** Price a change of plan. Changes nothing. */
+  private async priceChange(tenantId: string, toPlanId: string) {
+    const sub = await this.prisma.subscription.findUnique({ where: { tenantId }, include: { plan: true } });
+    // Nothing has been paid for that could be credited: the plan is simply bought.
+    const refuse = (refusalReason: string, message: string) => new BadRequestException({ message, refusalReason });
+    if (!sub) throw refuse('no-subscription', 'There is no subscription to change.');
+    if (sub.currentPeriodEnd <= new Date()) throw refuse('expired', 'The current period has ended.');
+    if (sub.status !== 'ACTIVE') throw refuse('not-active', 'The current plan is not active.');
+
+    const target = await this.planFor(tenantId, toPlanId);
+    if (target.id === sub.planId) throw new BadRequestException('You are already on this plan.');
+    if (planPriceMinor(target, sub.billingCycle) <= 0) throw new BadRequestException('Choose the free plan directly.');
+    const quote = quoteChange(sub.plan, target, {
+      cycle: sub.billingCycle, periodStart: sub.currentPeriodStart, periodEnd: sub.currentPeriodEnd, now: new Date(),
     });
-    if (!sub) throw new NotFoundException('Subscription not found');
+    return { sub, target, quote };
+  }
 
-    const targetPlan = await this.planFor(scope.tenantId, toPlanId);
-
-    const now        = new Date();
-    const periodEnd  = sub.currentPeriodEnd;
-    const periodStart = sub.currentPeriodStart;
-
-    const totalMs     = periodEnd.getTime() - periodStart.getTime();
-    const remainingMs = Math.max(0, periodEnd.getTime() - now.getTime());
-    const ratio       = totalMs > 0 ? remainingMs / totalMs : 0;
-
-    const currentMonthlyPrice = (sub.plan as any).priceMonthly ?? 0;
-    const credit      = ratio * currentMonthlyPrice;
-    const amountDue   = Math.max(0, targetPlan.priceMonthly - credit);
-
-    const kind = targetPlan.priceMonthly >= (sub.plan as any).priceMonthly
-      ? 'UPGRADE'
-      : 'DOWNGRADE';
-
-    const amountDueMinor = Math.max(0, Math.round(amountDue * 100));
-    const creditMinor    = Math.round(credit * 100);
-    const grantedDays    = kind === 'DOWNGRADE' ? Math.round(remainingMs / 86400000) : null;
-
-    const planChange = await this.prisma.planChange.create({
-      data: {
-        tenantId:          scope.tenantId,
-        fromPlanId:        sub.planId,
-        toPlanId,
-        kind:              kind as any,
-        status:            'PENDING' as any,
-        amountDueMinor,
-        currency:          'inr',
-        resultPeriodStart: now,
-        resultPeriodEnd:   periodEnd,
-      },
-    });
-
+  async getPlanChangeQuote(scope: TenantScope, toPlanId: string) {
+    const { sub, target, quote } = await this.priceChange(scope.tenantId, toPlanId);
     return {
-      id:           planChange.id,
-      kind,
-      currentPlan:  { id: sub.planId, displayName: (sub.plan as any).displayName ?? (sub.plan as any).name },
-      targetPlan:   { id: toPlanId,   displayName: (targetPlan as any).displayName ?? targetPlan.name },
-      amountDueMinor,
-      amountDue,
-      creditMinor,
-      credit,
-      currency:        'inr',
-      effectiveAt:     now.toISOString(),
-      periodStart:     sub.currentPeriodStart.toISOString(),
-      periodEnd:       periodEnd.toISOString(),
-      grantedDays,
-      requiresPayment: amountDueMinor > 0,
+      kind:           quote.kind,
+      currentPlan:    { id: sub.planId, displayName: sub.plan.displayName ?? sub.plan.name },
+      targetPlan:     { id: target.id,  displayName: target.displayName ?? target.name },
+      amountDueMinor: quote.amountDueMinor,
+      amountDue:      quote.amountDueMinor / 100,
+      creditMinor:    quote.creditMinor,
+      credit:         quote.creditMinor / 100,
+      currency:       'inr',
+      periodStart:    quote.periodStart.toISOString(),
+      periodEnd:      quote.periodEnd.toISOString(),
+      grantedDays:    quote.grantedDays,
+      requiresPayment: quote.amountDueMinor > 0,
     };
   }
 
-  async checkoutPlanChange(scope: TenantScope, planChangeId: string) {
-    const planChange = await this.prisma.planChange.findFirst({
-      where: { id: planChangeId, tenantId: scope.tenantId },
-    });
-    if (!planChange) throw new NotFoundException('Plan change not found');
-    if (planChange.status !== 'PENDING') {
-      throw new BadRequestException('Plan change is not in PENDING status');
-    }
+  /** Change plan: at once when nothing is due, otherwise after payment. Priced again here. */
+  async changePlan(scope: TenantScope, toPlanId: string, pay: PayWith = {}) {
+    const { sub, target, quote } = await this.priceChange(scope.tenantId, toPlanId);
+    const free = quote.amountDueMinor === 0;
+    const row = {
+      tenantId: scope.tenantId, fromPlanId: sub.planId, toPlanId: target.id, kind: quote.kind,
+      amountDueMinor: quote.amountDueMinor, resultPeriodStart: quote.periodStart, resultPeriodEnd: quote.periodEnd,
+    };
 
-    if (planChange.amountDueMinor === 0) {
+    if (free) {
       await this.prisma.$transaction([
+        this.prisma.planChange.create({ data: { ...row, status: 'APPLIED', appliedAt: new Date() } }),
         this.prisma.subscription.update({
           where: { tenantId: scope.tenantId },
-          data:  { planId: planChange.toPlanId },
-        }),
-        this.prisma.planChange.update({
-          where: { id: planChangeId },
-          data:  { status: 'APPLIED' as any, appliedAt: new Date() },
+          data:  { planId: target.id, currentPeriodStart: quote.periodStart, currentPeriodEnd: quote.periodEnd },
         }),
       ]);
-      return {
-        applied:    true,
-        kind:       planChange.kind,
-        grantedDays: planChange.kind === 'DOWNGRADE'
-          ? Math.round((planChange.resultPeriodEnd.getTime() - Date.now()) / 86400000)
-          : null,
-        periodEnd:  planChange.resultPeriodEnd,
-      };
+      return { applied: true, kind: quote.kind, grantedDays: quote.grantedDays, periodEnd: quote.periodEnd };
     }
 
-    // Paid upgrade — create Razorpay order
-    const razorpayKeyId  = process.env['RAZORPAY_KEY_ID'];
-    const razorpaySecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!razorpayKeyId || !razorpaySecret) throw new BadRequestException('Razorpay not configured');
-
-    const toPlan = await this.getPlanById(planChange.toPlanId);
-
-    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString('base64');
-    const res = await fetch('https://api.razorpay.com/v1/orders', {
-      method:  'POST',
-      headers: { Authorization: `Basic ${authHeader}`, 'Content-Type': 'application/json' },
-      body:    JSON.stringify({
-        amount:   planChange.amountDueMinor,
-        currency: 'INR',
-        receipt:  `planchange-${planChangeId}-${Date.now()}`,
-        notes:    { tenantId: scope.tenantId, planChangeId },
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new BadRequestException(`Razorpay error: ${err}`);
-    }
-
-    const order = await res.json() as any;
-    return {
-      orderId:    order.id,
-      amount:     order.amount,
-      currency:   (order.currency as string).toUpperCase(),
-      keyId:      razorpayKeyId,
-      applied:    false,
-      kind:       planChange.kind,
-      amountDue:  planChange.amountDueMinor / 100,
-      planChangeId,
-      planName:   (toPlan as any).displayName ?? toPlan.name,
-    };
+    const change = await this.prisma.planChange.create({ data: row });
+    return this.startPayment(scope, {
+      purpose: 'plan_change', amountMinor: quote.amountDueMinor,
+      description: target.displayName ?? target.name,
+      details: { planChangeId: change.id, planId: target.id, billingCycle: sub.billingCycle },
+    }, pay);
   }
 
   async getBillingPortal(scope: TenantScope) {
@@ -817,8 +877,8 @@ export class BillingService {
         reason: `Your ${sub?.plan?.displayName ?? 'current'} plan does not include a wallet. Change plan to add one.`,
       };
     }
-    if (!process.env['RAZORPAY_KEY_ID'] || !process.env['RAZORPAY_KEY_SECRET']) {
-      return { enabled: false, reason: 'Online payment is not configured yet.' };
+    if (!(await this.gateways.methodsFor(tenantId)).length) {
+      return { enabled: false, reason: await this.gateways.unavailableReason(tenantId) };
     }
     return { enabled: true, reason: null };
   }
@@ -991,7 +1051,7 @@ export class BillingService {
     });
   }
 
-  // ── Razorpay checkout ──────────────────────────────────────────────────────
+  // ── Buying credit ──────────────────────────────────────────────────────────
 
   /**
    * A top-up order, refused with the specific reason when the wallet is not available.
@@ -999,10 +1059,24 @@ export class BillingService {
    * Guarded here rather than only in the interface: the button being hidden is a
    * courtesy, not a control.
    */
-  async createWalletTopUpOrder(scope: TenantScope, amountMinor: number, currency?: string) {
+  async createWalletTopUpOrder(scope: TenantScope, amountMinor: number, pay: PayWith = {}) {
     const access = await this.walletAccess(scope.tenantId);
     if (!access.enabled) throw new BadRequestException(access.reason ?? 'Wallet top-ups are unavailable.');
-    return this.createRazorpayOrder(scope, amountMinor, currency);
+    if (!Number.isInteger(amountMinor) || amountMinor < 10_000 || amountMinor > 50_000_000) {
+      throw new BadRequestException('Enter an amount between ₹100 and ₹5,00,000.');
+    }
+    await this.assertResellerCanCover(scope.tenantId, amountMinor);
+    return this.startPayment(scope, { purpose: 'wallet_topup', amountMinor, description: 'Wallet top-up', details: {} }, pay);
+  }
+
+  /** Better to refuse before the client pays than to hold their money after. */
+  private async assertResellerCanCover(tenantId: string, amountMinor: number) {
+    const collectorId = await this.gateways.collectorFor(tenantId);
+    if (!collectorId) return;
+    const wallet = await this.prisma.wallet.findUnique({ where: { tenantId: collectorId }, select: { balanceMinor: true } });
+    if ((wallet?.balanceMinor ?? 0) < amountMinor) {
+      throw new BadRequestException('Your provider cannot take this top-up right now. Contact them, or try a smaller amount.');
+    }
   }
 
   /**
@@ -1057,7 +1131,6 @@ export class BillingService {
       used,
       extra,
       remaining: unlimited ? null : Math.max(0, included - used) + extra,
-      hasRazorpay: Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']),
     };
   }
 
@@ -1067,7 +1140,7 @@ export class BillingService {
    * Priced from the pack list on this side, never from the request: a price that arrives
    * with the order is a price the buyer can choose.
    */
-  async createAiCreditOrder(scope: TenantScope, packId: string) {
+  async createAiCreditOrder(scope: TenantScope, packId: string, pay: PayWith = {}) {
     const pack = await this.packById(packId);
     if (!pack) throw new BadRequestException('That credit pack is not on sale.');
 
@@ -1079,435 +1152,11 @@ export class BillingService {
       throw new BadRequestException('This plan has no AI, so extra credits would do nothing. Upgrade first.');
     }
 
-    const order = await this.createRazorpayOrder(scope, pack.priceMinor, 'INR', {
-      receipt: `aicredits-${scope.tenantId}-${Date.now()}`,
-      notes:   { tenantId: scope.tenantId, purpose: 'ai_credits', packId: pack.id },
-    }) as { id: string; amount: number; currency: string };
-
-    return {
-      orderId:  order.id,
-      amount:   order.amount,
-      currency: order.currency,
-      keyId:    process.env['RAZORPAY_KEY_ID'],
-      credits:  pack.credits,
-      packId:   pack.id,
-    };
-  }
-
-  /**
-   * Hand over the credits once Razorpay says they were paid for.
-   *
-   * The signature alone is not enough — it proves the response was not tampered with, not
-   * that this order was for these credits — so the order is read back from Razorpay and
-   * its amount, currency and notes have to match the pack. The Payment row's unique
-   * provider id is what stops a replay granting them twice, and is also why the webhook
-   * can safely do the same work when someone closes the browser mid-payment.
-   */
-  async verifyAiCreditPayment(
-    scope: TenantScope,
-    body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
-  ) {
-    const crypto = await import('crypto');
-    const keySecret = process.env['RAZORPAY_KEY_SECRET'] ?? '';
-    const expected = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
-      .digest('hex');
-    if (expected !== body.razorpay_signature) {
-      throw new BadRequestException('Invalid payment signature');
-    }
-
-    const already = await this.prisma.payment.findUnique({
-      where:  { providerPaymentId: body.razorpay_payment_id },
-      select: { tenantId: true },
-    });
-    if (already) {
-      if (already.tenantId !== scope.tenantId) {
-        throw new BadRequestException('This payment has already been applied');
-      }
-      const now = await this.aiCredits(scope);
-      return { applied: true, alreadyApplied: true, remaining: now.remaining ?? null };
-    }
-
-    const keyId = process.env['RAZORPAY_KEY_ID'];
-    if (!keyId || !keySecret) throw new BadRequestException('Razorpay not configured');
-    const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-    const res = await fetch(
-      `https://api.razorpay.com/v1/orders/${encodeURIComponent(body.razorpay_order_id)}`,
-      { headers: { Authorization: `Basic ${auth}` }, cache: 'no-store' },
-    );
-    if (!res.ok) throw new BadRequestException('Unable to verify this payment with Razorpay');
-    const order = await res.json() as {
-      amount: number; currency: string; status: string; notes?: Record<string, string>;
-    };
-
-    const pack = await this.packById(order.notes?.packId ?? '');
-    if (
-      order.status !== 'paid' ||
-      order.currency !== 'INR' ||
-      !pack ||
-      order.amount !== pack.priceMinor ||
-      order.notes?.purpose !== 'ai_credits' ||
-      order.notes?.tenantId !== scope.tenantId
-    ) {
-      throw new BadRequestException('Payment does not match a credit pack for this account');
-    }
-
-    await this.grantAiCredits(scope.tenantId, pack.credits, {
-      paymentId: body.razorpay_payment_id,
-      orderId:   body.razorpay_order_id,
-      amountMinor: order.amount,
-    });
-
-    const now = await this.aiCredits(scope);
-    return { applied: true, credits: pack.credits, remaining: now.remaining ?? null };
-  }
-
-  /** Adds the credits and records what was paid, at most once per Razorpay payment. */
-  private async grantAiCredits(
-    tenantId: string,
-    credits: number,
-    payment: { paymentId: string; orderId?: string; amountMinor: number },
-  ): Promise<void> {
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.payment.create({
-          data: {
-            tenantId,
-            provider:          'razorpay',
-            providerPaymentId: payment.paymentId,
-            orderId:           payment.orderId ?? null,
-            amountMinor:       payment.amountMinor,
-            currency:          'inr',
-            purpose:           'ai_credits',
-          },
-        });
-        await tx.subscription.update({
-          where: { tenantId },
-          data:  { aiCreditsExtra: { increment: credits } } as any,
-        });
-      });
-      this.logger.log(`Granted ${credits} AI credits to tenant ${tenantId} for payment ${payment.paymentId}`);
-    } catch (err: any) {
-      // The unique provider id is the guard; a second attempt for the same payment lands
-      // here and has nothing left to do.
-      if (err?.code === 'P2002') return;
-      throw err;
-    }
-  }
-
-  async createRazorpayOrder(
-    scope: TenantScope,
-    amountMinor: number,
-    currency = 'INR',
-    opts: { receipt?: string; notes?: Record<string, string> } = {},
-  ) {
-    if (amountMinor <= 0) throw new BadRequestException('Amount must be positive');
-
-    const razorpayKeyId  = process.env['RAZORPAY_KEY_ID'];
-    const razorpaySecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!razorpayKeyId || !razorpaySecret) throw new BadRequestException('Razorpay not configured');
-
-    const auth = Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString('base64');
-    const res  = await fetch('https://api.razorpay.com/v1/orders', {
-      method:  'POST',
-      headers: {
-        Authorization:  `Basic ${auth}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        amount:   amountMinor,
-        currency,
-        receipt:  opts.receipt ?? `wallet-${scope.tenantId}-${Date.now()}`,
-        notes:    opts.notes   ?? { tenantId: scope.tenantId },
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new BadRequestException(`Razorpay error: ${err}`);
-    }
-
-    return res.json();
-  }
-
-  // ── Razorpay webhook ───────────────────────────────────────────────────────
-
-  async handleRazorpayWebhook(rawBody: string, signature: string) {
-    const crypto = await import('crypto');
-    const secret = process.env['RAZORPAY_WEBHOOK_SECRET'] ?? '';
-    const expected = crypto
-      .createHmac('sha256', secret)
-      .update(rawBody)
-      .digest('hex');
-
-    const sigBuf = Buffer.from(signature);
-    const expBuf = Buffer.from(expected);
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      throw new BadRequestException('Invalid webhook signature');
-    }
-
-    const event = JSON.parse(rawBody) as any;
-    if (event.event === 'payment.captured') {
-      await this.applyRazorpayPayment(event.payload?.payment?.entity);
-    }
-
-    return { ok: true };
-  }
-
-  private async applyRazorpayPayment(payment: any) {
-    if (!payment) return;
-    const tenantId    = payment.notes?.tenantId as string;
-    const amountMinor = payment.amount as number;
-    if (!tenantId || !amountMinor) return;
-
-    // Not every captured payment is money for the wallet. A credit pack is paid for
-    // directly and has to land as credits — putting it in the wallet would both give the
-    // customer nothing they asked for and leave them with a balance they did not want.
-    if (payment.notes?.purpose === 'ai_credits') {
-      const pack = await this.packById(payment.notes?.packId ?? '');
-      if (!pack || pack.priceMinor !== amountMinor) {
-        this.logger.error(
-          `Captured AI credit payment ${payment.id} does not match pack ${payment.notes?.packId} — not granted`,
-        );
-        return;
-      }
-      await this.grantAiCredits(tenantId, pack.credits, {
-        paymentId: payment.id, orderId: payment.order_id, amountMinor,
-      });
-      return;
-    }
-
-    await this.creditWalletOnce(tenantId, payment.id, amountMinor);
-  }
-
-  /**
-   * Put a paid-for top-up into the wallet, at most once.
-   *
-   * Shared by the webhook and by the screen's own confirmation, because both can arrive
-   * and either may be first: the browser confirms as soon as the payment window closes,
-   * and Razorpay's webhook turns up whether or not the browser is still open. The
-   * idempotency key is the payment, so whichever is second does nothing.
-   *
-   * @returns the balance after, in paise.
-   */
-  private async creditWalletOnce(tenantId: string, paymentId: string, amountMinor: number): Promise<number> {
-    const idempotencyKey = `razorpay:${paymentId}`;
-    const existing = await this.prisma.walletTransaction.findUnique({
-      where:  { idempotencyKey },
-      select: { balanceAfterMinor: true },
-    });
-    if (existing) return existing.balanceAfterMinor;
-
-    try {
-      return await this.prisma.$transaction(async tx => {
-        const wallet = await tx.wallet.upsert({
-          where:  { tenantId },
-          create: { tenantId, balanceMinor: 0 },
-          update: {},
-        });
-        const newBalance = wallet.balanceMinor + amountMinor;
-        await tx.wallet.update({ where: { tenantId }, data: { balanceMinor: newBalance } });
-        await tx.walletTransaction.create({
-          data: {
-            tenantId,
-            type:             'TOPUP',
-            amountMinor,
-            balanceAfterMinor: newBalance,
-            description:      `Razorpay payment ${paymentId}`,
-            referenceType:    'razorpay_payment',
-            referenceId:      paymentId,
-            idempotencyKey,
-          },
-        });
-        return newBalance;
-      });
-    } catch (err: any) {
-      // Both arrived at once; the other one won.
-      if (err?.code === 'P2002') {
-        const row = await this.prisma.walletTransaction.findUnique({
-          where:  { idempotencyKey },
-          select: { balanceAfterMinor: true },
-        });
-        if (row) return row.balanceAfterMinor;
-      }
-      throw err;
-    }
-  }
-
-  /**
-   * Credit a top-up as soon as the payment window closes, rather than waiting.
-   *
-   * The wallet screen has always posted the Razorpay result back after paying and there
-   * was no route to receive it, so a top-up that went through showed an error and the
-   * money appeared minutes later when the webhook arrived. As with the credit packs, the
-   * signature only proves the response is untampered, so the order is read back from
-   * Razorpay and has to be a paid order belonging to this account.
-   */
-  async confirmWalletTopUp(
-    scope: TenantScope,
-    body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
-  ) {
-    const crypto = await import('crypto');
-    const keyId     = process.env['RAZORPAY_KEY_ID'];
-    const keySecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!keyId || !keySecret) throw new BadRequestException('Razorpay not configured');
-
-    const expected = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
-      .digest('hex');
-    if (expected !== body.razorpay_signature) {
-      throw new BadRequestException('Invalid payment signature');
-    }
-
-    const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-    const res = await fetch(
-      `https://api.razorpay.com/v1/orders/${encodeURIComponent(body.razorpay_order_id)}`,
-      { headers: { Authorization: `Basic ${auth}` }, cache: 'no-store' },
-    );
-    if (!res.ok) throw new BadRequestException('Unable to verify this payment with Razorpay');
-    const order = await res.json() as {
-      amount: number; currency: string; status: string; notes?: Record<string, string>;
-    };
-
-    if (
-      order.status !== 'paid' ||
-      order.notes?.tenantId !== scope.tenantId ||
-      // A credit pack is paid for the same way and must not land as wallet money.
-      order.notes?.purpose === 'ai_credits'
-    ) {
-      throw new BadRequestException('Payment does not match a wallet top-up for this account');
-    }
-
-    const balanceMinor = await this.creditWalletOnce(
-      scope.tenantId, body.razorpay_payment_id, order.amount,
-    );
-    return { balanceMinor };
-  }
-
-  // ── Stripe checkout ────────────────────────────────────────────────────────
-
-  async createStripeCheckout(scope: TenantScope, planId: string, billingCycle: 'MONTHLY' | 'ANNUAL') {
-    const plan = await this.planFor(scope.tenantId, planId);
-    if (!plan.stripePriceId) throw new BadRequestException('Plan does not have a Stripe price');
-
-    const stripeSecretKey = process.env['STRIPE_SECRET_KEY'];
-    if (!stripeSecretKey) throw new BadRequestException('Stripe not configured');
-
-    const price  = billingCycle === 'ANNUAL' ? plan.priceAnnual : plan.priceMonthly;
-    const appUrl = process.env['APP_URL'] ?? 'http://localhost:3000';
-
-    const res = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-      method:  'POST',
-      headers: {
-        Authorization:  `Bearer ${stripeSecretKey}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        mode:                'subscription',
-        'line_items[0][price]':    plan.stripePriceId,
-        'line_items[0][quantity]': '1',
-        success_url: `${appUrl}/dashboard/billing?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url:  `${appUrl}/dashboard/billing`,
-        'metadata[tenantId]':     scope.tenantId,
-        'metadata[planId]':       planId,
-        'metadata[billingCycle]': billingCycle,
-      }).toString(),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new BadRequestException(`Stripe error: ${err}`);
-    }
-
-    const session = await res.json() as any;
-    return { url: session.url, sessionId: session.id };
-  }
-
-  // ── Stripe webhook ─────────────────────────────────────────────────────────
-
-  async handleStripeWebhook(rawBody: string, signature: string) {
-    const crypto     = await import('crypto');
-    const secret     = process.env['STRIPE_WEBHOOK_SECRET'] ?? '';
-    const parts      = signature.split(',').reduce<Record<string, string>>((acc, p) => {
-      const [k, v] = p.split('=');
-      acc[k] = v;
-      return acc;
-    }, {});
-    const ts      = parts['t'];
-    const sigHash = parts['v1'];
-    const payload = `${ts}.${rawBody}`;
-    const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
-
-    if (!sigHash || sigHash !== expected) {
-      throw new BadRequestException('Invalid Stripe signature');
-    }
-
-    const event = JSON.parse(rawBody) as any;
-    if (event.type === 'checkout.session.completed') {
-      await this.applyStripeCheckout(event.data?.object);
-    }
-
-    return { ok: true };
-  }
-
-  private async applyStripeCheckout(session: any) {
-    if (!session) return;
-    const tenantId    = session.metadata?.tenantId as string;
-    const planId      = session.metadata?.planId as string;
-    const billingCycle = (session.metadata?.billingCycle ?? 'MONTHLY') as string;
-    if (!tenantId || !planId) return;
-
-    const idempotencyKey = `stripe:session:${session.id}`;
-    const existing = await this.prisma.walletTransaction.findUnique({ where: { idempotencyKey } });
-    if (existing) return;
-
-    const now = new Date();
-    const end = billingCycle === 'ANNUAL'
-      ? new Date(now.getFullYear() + 1, now.getMonth(), now.getDate())
-      : new Date(now.getFullYear(), now.getMonth() + 1, now.getDate());
-
-    await this.prisma.subscription.upsert({
-      where:  { tenantId },
-      create: {
-        tenantId,
-        planId,
-        status:             'ACTIVE',
-        billingCycle:       billingCycle as any,
-        currentPeriodStart: now,
-        currentPeriodEnd:   end,
-        stripeCustomerId:   session.customer,
-        stripeSubId:        session.subscription,
-      },
-      update: {
-        planId,
-        status:             'ACTIVE',
-        billingCycle:       billingCycle as any,
-        currentPeriodStart: now,
-        currentPeriodEnd:   end,
-        stripeCustomerId:   session.customer,
-        stripeSubId:        session.subscription,
-      },
-    });
-
-    // Record a sentinel tx so we deduplicate future replays
-    const wallet = await this.prisma.wallet.upsert({
-      where:  { tenantId },
-      create: { tenantId, balanceMinor: 0 },
-      update: {},
-    });
-    await this.prisma.walletTransaction.create({
-      data: {
-        tenantId,
-        type:              'ADJUSTMENT',
-        amountMinor:       0,
-        balanceAfterMinor: wallet.balanceMinor,
-        description:       `Stripe plan activation ${session.id}`,
-        referenceType:     'stripe_session',
-        referenceId:       session.id,
-        idempotencyKey,
-      },
-    });
+    await this.assertResellerCanCover(scope.tenantId, pack.priceMinor);
+    return this.startPayment(scope, {
+      purpose: 'ai_credits', amountMinor: pack.priceMinor,
+      description: `${pack.credits.toLocaleString('en-IN')} AI replies`,
+      details: { packId: pack.id, credits: pack.credits },
+    }, pay);
   }
 }

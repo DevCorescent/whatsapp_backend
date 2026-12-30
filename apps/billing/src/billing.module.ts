@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { PrismaModule } from '@lib/prisma';
-import { MessageRatesModule } from '@lib/common';
+import { MessageRatesModule, PaymentGatewaysModule } from '@lib/common';
 import { BillingController } from './billing.controller';
 import { BillingService } from './billing.service';
 
@@ -10,6 +10,7 @@ import { BillingService } from './billing.service';
     ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
     PrismaModule,
     MessageRatesModule,
+    PaymentGatewaysModule,
   ],
   controllers: [BillingController],
   providers:   [BillingService],

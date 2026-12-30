@@ -6,7 +6,7 @@ import {
   TenantScope, PERMISSIONS, accountCeiling, roleDefaults, resolvePermission, MessageRatesService, WalletService,
   decryptSecret, computeBulkPrices, type BulkPriceChange, PermissionsService,
   type Permission, PLATFORM_PERMISSIONS, requireFields, isInvitableRole, StorageService,
-  TENANT_ROLES, subdomainFromName, isClaimableSubdomain, csvCell,
+  TENANT_ROLES, subdomainFromName, isClaimableSubdomain, csvCell, setCommissionStatus,
 } from '@lib/common';
 import * as bcrypt from 'bcryptjs';
 import { randomUUID } from 'node:crypto';
@@ -211,7 +211,7 @@ export class AdminService {
         data: {
           name, slug,
           accountType:  (isReseller ? 'RESELLER' : 'CLIENT') as any,
-          ...(isReseller ? { resellerType: body.resellerType as any, commissionRate: body.commissionRate ?? null } : {}),
+          ...(isReseller ? { resellerType: body.resellerType as any, commissionRate: Math.min(100, Math.max(0, Number(body.commissionRate) || 0)) } : {}),
           ...(!isReseller && body.resellerId ? { parentId: body.resellerId, referredById: body.resellerId } : {}),
           settings: { create: {} },
         },
@@ -2772,16 +2772,9 @@ export class AdminService {
 
   async updateCommission(scope: TenantScope, id: string, data: { status: string; note?: string }) {
     await this.guard(scope, 'platform.commissions.manage');
-    const existing = await this.prisma.resellerCommission.findUnique({ where: { id } });
-    if (!existing) throw new NotFoundException('Commission not found');
-    const updated = await this.prisma.resellerCommission.update({
-      where: { id },
-      data:  {
-        status: data.status as any,
-        ...(data.note ? { note: data.note } : {}),
-        ...(data.status === 'PAID' ? { paidAt: new Date() } : { paidAt: null }),
-      },
-    });
+    const { status } = data;
+    if (status !== 'PAID' && status !== 'CANCELLED') throw new BadRequestException('Add it to the wallet or cancel it.');
+    const updated = await this.prisma.$transaction((tx) => setCommissionStatus(tx, id, status, data.note), { timeout: 15_000 });
     await this.prisma.auditLog.create({
       data: {
         tenantId:   scope.tenantId,

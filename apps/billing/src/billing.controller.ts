@@ -1,10 +1,10 @@
 import {
-  Controller, Get, Post, Put, Patch, Body, Query, Headers, RawBody,
-  UseGuards, HttpCode, HttpStatus, Req,
+  Controller, Get, Post, Patch, Body, Query,
+  UseGuards, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard, CurrentTenant, TenantScope } from '@lib/common';
-import { BillingService } from './billing.service';
+import { BillingService, type PayWith, type PaymentResult } from './billing.service';
 
 @ApiTags('billing')
 @Controller('billing')
@@ -54,16 +54,17 @@ export class BillingController {
   checkout(
     @CurrentTenant() scope: TenantScope,
     @Body('planId') planId: string,
+    @Body() pay: PayWith,
   ) {
-    return this.svc.checkout(scope, planId);
+    return this.svc.checkout(scope, planId, pay);
   }
 
   @Post('renew')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Create a payment order to renew the current plan early' })
-  renewSubscription(@CurrentTenant() scope: TenantScope) {
-    return this.svc.createRenewalOrder(scope);
+  renewSubscription(@CurrentTenant() scope: TenantScope, @Body() pay: PayWith) {
+    return this.svc.createRenewalOrder(scope, pay);
   }
 
   /**
@@ -79,36 +80,25 @@ export class BillingController {
 
   @Post('ai-credits/order')
   @ApiOperation({ summary: 'Start paying for a pack of extra AI credits' })
-  createAiCreditOrder(@CurrentTenant() scope: TenantScope, @Body('packId') packId: string) {
-    return this.svc.createAiCreditOrder(scope, packId);
+  createAiCreditOrder(@CurrentTenant() scope: TenantScope, @Body('packId') packId: string, @Body() pay: PayWith) {
+    return this.svc.createAiCreditOrder(scope, packId, pay);
   }
 
-  @Put('ai-credits/order')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Hand over the credits once Razorpay confirms the payment' })
-  confirmAiCreditOrder(
-    @CurrentTenant() scope: TenantScope,
-    @Body() body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
-  ) {
-    return this.svc.verifyAiCreditPayment(scope, body);
-  }
-
-  @Post('verify-payment')
+  @Get('methods')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Verify Razorpay payment and activate subscription' })
-  verifyPayment(
-    @CurrentTenant() scope: TenantScope,
-    @Body() body: {
-      razorpay_order_id:   string;
-      razorpay_payment_id: string;
-      razorpay_signature:  string;
-      planId?:             string;
-      planChangeId?:       string;
-      renewSubscription?:  boolean;
-    },
-  ) {
-    return this.svc.verifyRazorpayPayment(scope, body);
+  @ApiOperation({ summary: 'How this account can pay (Razorpay, Stripe, or neither)' })
+  paymentMethods(@CurrentTenant() scope: TenantScope) {
+    return this.svc.paymentMethods(scope);
+  }
+
+  @Post('confirm')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Confirm a payment with the provider and hand over what was bought' })
+  confirmPayment(@CurrentTenant() scope: TenantScope, @Body() body: PaymentResult) {
+    return this.svc.confirmPayment(scope, body);
   }
 
   @Post('cancel')
@@ -137,20 +127,20 @@ export class BillingController {
   getPlanChangeQuote(
     @CurrentTenant() scope: TenantScope,
     @Query('planId') planId: string,
-    @Query('cycle')  cycle?: string,
   ) {
-    return this.svc.getPlanChangeQuote(scope, planId, cycle);
+    return this.svc.getPlanChangeQuote(scope, planId);
   }
 
   @Post('change')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Checkout / apply a pending plan change' })
-  checkoutPlanChange(
+  changePlan(
     @CurrentTenant() scope: TenantScope,
-    @Body('planChangeId') planChangeId: string,
+    @Body('planId') planId: string,
+    @Body() pay: PayWith,
   ) {
-    return this.svc.checkoutPlanChange(scope, planChangeId);
+    return this.svc.changePlan(scope, planId, pay);
   }
 
   @Post('portal')
@@ -193,53 +183,5 @@ export class BillingController {
     @Body('thresholdMinor') thresholdMinor: number,
   ) {
     return this.svc.updateWalletThreshold(scope, thresholdMinor);
-  }
-
-  @Post('razorpay/order')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Create a Razorpay order for wallet top-up' })
-  createRazorpayOrder(
-    @CurrentTenant() scope: TenantScope,
-    @Body('amountMinor') amountMinor: number,
-    @Body('currency')    currency?: string,
-  ) {
-    return this.svc.createRazorpayOrder(scope, amountMinor, currency);
-  }
-
-  @Post('stripe/checkout')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Create a Stripe checkout session for plan purchase' })
-  createStripeCheckout(
-    @CurrentTenant() scope: TenantScope,
-    @Body('planId')      planId: string,
-    @Body('billingCycle') billingCycle: 'MONTHLY' | 'ANNUAL',
-  ) {
-    return this.svc.createStripeCheckout(scope, planId, billingCycle ?? 'MONTHLY');
-  }
-
-  // ── Webhooks (no auth — verified by signature) ────────────────────────────
-
-  @Post('webhooks/razorpay')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Razorpay payment webhook' })
-  async razorpayWebhook(
-    @Req() req: any,
-    @Headers('x-razorpay-signature') sig: string,
-  ) {
-    const rawBody = req.rawBody ?? JSON.stringify(req.body);
-    return this.svc.handleRazorpayWebhook(rawBody, sig ?? '');
-  }
-
-  @Post('webhooks/stripe')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Stripe payment webhook' })
-  async stripeWebhook(
-    @Req() req: any,
-    @Headers('stripe-signature') sig: string,
-  ) {
-    const rawBody = req.rawBody ?? JSON.stringify(req.body);
-    return this.svc.handleStripeWebhook(rawBody, sig ?? '');
   }
 }
