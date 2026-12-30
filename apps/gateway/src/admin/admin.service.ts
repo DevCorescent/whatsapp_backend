@@ -732,7 +732,13 @@ export class AdminService {
       orderBy: [{ sortOrder: 'asc' }, { priceMonthly: 'asc' }],
       include: {
         ownerTenant: { select: { id: true, name: true, slug: true } },
-        _count: { select: { subscriptions: { where: { status: { in: ['ACTIVE', 'TRIALING'] } } } } },
+        // The number on the card is "how many customers are on this plan". A platform
+        // account, or one that has been switched off, is not in the Customers list, so
+        // counting it made Growth read 2 while only Maargdarshak was on that plan.
+        _count: { select: { subscriptions: { where: {
+          status: { in: ['ACTIVE', 'TRIALING'] },
+          tenant: { accountType: { not: 'PLATFORM' }, isActive: true },
+        } } } },
       },
     });
   }
@@ -1572,7 +1578,7 @@ export class AdminService {
   async listStaff(scope: TenantScope) {
     await this.guard(scope, 'platform.staff.manage');
     const users = await this.prisma.user.findMany({
-      where:  { tenantId: scope.tenantId, role: { not: 'SUPER_ADMIN' as any } },
+      where:  { tenantId: scope.tenantId },
       select: {
         id: true, name: true, email: true, role: true, isActive: true,
         lastLoginAt: true, createdAt: true, removedAt: true,

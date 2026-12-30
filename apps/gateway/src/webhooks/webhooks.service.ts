@@ -91,6 +91,10 @@ export class WebhooksService {
   }
 
   async generateApiKey(scope: TenantScope) {
+    const current = await this.getApiKey(scope);
+    if (!current.planAllows) {
+      throw new ForbiddenException('Your plan does not include API access.');
+    }
     const apiKey = crypto.randomBytes(32).toString('hex');
     await this.prisma.tenantSettings.upsert({
       where:  { tenantId: scope.tenantId },

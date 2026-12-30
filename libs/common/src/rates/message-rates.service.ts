@@ -162,7 +162,11 @@ export class MessageRatesService {
     const rows = await this.prisma.messageRate.findMany({
       where: {
         tenantId: { not: null },
-        ...(opts.resellerId ? { tenant: { parentId: opts.resellerId } } : {}),
+        tenant: {
+          accountType: { not: 'PLATFORM' },
+          isActive: true,
+          ...(opts.resellerId ? { parentId: opts.resellerId } : {}),
+        },
       },
       select: {
         category: true, priceMinor: true, updatedAt: true,
