@@ -3,7 +3,7 @@ import { PrismaService } from '@lib/prisma';
 import { InboundPipelineService } from '../../../../apps/messaging/src/webhook/inbound-pipeline.service';
 import {
   TenantScope, LeadQualificationService, CRITERIA, DEFAULT_WEIGHTS, scoreLabelFor,
-  normalizePhone, estimateRupees,
+  normalizePhone, estimateRupees, recordAudit,
 } from '@lib/common';
 import {
   buildLeadWhere, leadOrderBy, leadsToCsv,
@@ -365,6 +365,9 @@ export class LeadsService {
       leadTitle: lead.title,
       leadStage: stage.name,
     });
+    recordAudit(this.prisma, scope, {
+      action: 'CREATE', resource: 'lead', resourceId: lead.id, metadata: { title: lead.title, stage: stage.name },
+    });
     return lead;
   }
 
@@ -484,6 +487,10 @@ export class LeadsService {
       this.dispatchFlowTrigger(scope, lead.contactId, 'LEAD_STATUS_CHANGED', variables);
       if (closesLead) this.dispatchFlowTrigger(scope, lead.contactId, 'LEAD_CLOSED', variables);
     }
+    recordAudit(this.prisma, scope, {
+      action: 'UPDATE', resource: 'lead', resourceId: id,
+      metadata: { title: updated.title, fields: Object.keys(data), ...(nextStageName ? { stage: nextStageName } : {}) },
+    });
     return updated;
   }
 
@@ -507,8 +514,9 @@ export class LeadsService {
   }
 
   async deleteLead(scope: TenantScope, id: string) {
-    await this.getLead(scope, id);
+    const lead = await this.getLead(scope, id);
     await this.prisma.lead.delete({ where: { id } });
+    recordAudit(this.prisma, scope, { action: 'DELETE', resource: 'lead', resourceId: id, metadata: { title: lead.title } });
     return { deleted: true };
   }
 
@@ -598,6 +606,7 @@ export class LeadsService {
       }
     }
 
+    if (created) recordAudit(this.prisma, scope, { action: 'IMPORT', resource: 'lead', metadata: { created, failed } });
     return { created, failed, errors };
   }
 }

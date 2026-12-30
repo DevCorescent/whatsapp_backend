@@ -283,10 +283,16 @@ Reply with JSON only, no prose:
     config: { strategy: string; assignToId: string | null; onlineOnly: boolean } | null,
     departmentId: string | null,
   ): Promise<string | null> {
-    // Already owned by a person: leave it with them.
-    if (conversation.assignedToId) return conversation.assignedToId;
+    // Already owned by a person: leave it with them, unless a colleague is moving it and
+    // said where to. Without that exception a transfer went straight back to its owner.
+    const redirected = input.reason === 'MANUAL' && Boolean(input.assignToId || input.departmentId);
+    if (conversation.assignedToId && !redirected) return conversation.assignedToId;
 
-    const strategy = input.assignToId ? 'SPECIFIC_USER' : (config?.strategy ?? 'LEAST_BUSY');
+    const configured = config?.strategy ?? 'LEAST_BUSY';
+    // A colleague who picked a team meant that team, not the one person set as default.
+    const strategy = input.assignToId ? 'SPECIFIC_USER'
+      : redirected && configured === 'SPECIFIC_USER' ? 'LEAST_BUSY'
+      : configured;
     const wanted = input.assignToId ?? config?.assignToId ?? null;
 
     if (strategy === 'SPECIFIC_USER' && wanted) {

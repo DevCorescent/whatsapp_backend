@@ -1,10 +1,10 @@
 import {
-  Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, UseGuards,
+  BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, NotFoundException, Param, Patch, Post, Put, Query, UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AllowAnyMember, CurrentTenant, HandoverService, JwtAuthGuard, PermissionGuard,
-  RequiresPermission, TenantScope,
+  RequiresPermission, TenantScope, recordAudit,
   DEFAULT_REQUEST_KEYWORDS, HANDOVER_REASON_LABELS, type HandoverReason,
 } from '@lib/common';
 import { PrismaService } from '@lib/prisma';
@@ -66,17 +66,24 @@ export class HandoverController {
     @CurrentTenant() scope: TenantScope,
     @Body() body: { conversationId?: string; note?: string; departmentId?: string; assignToId?: string; reason?: string },
   ) {
-    if (!body.conversationId) return { error: 'Which conversation?' };
+    if (!body.conversationId) throw new BadRequestException('Which conversation?');
     // Scoped by hand: the service takes a conversation id and must not accept one from
     // another workspace just because the caller asked for it.
     const conversation = await this.prisma.conversation.findFirst({
       where:  { id: body.conversationId, tenantId: scope.tenantId, businessId: scope.businessId },
       select: { id: true },
     });
-    if (!conversation) return { error: 'That conversation does not exist here' };
+    if (!conversation) throw new NotFoundException('That conversation does not exist here');
+    if (body.assignToId) {
+      const member = await this.prisma.user.findFirst({
+        where:  { id: body.assignToId, tenantId: scope.tenantId, isActive: true, removedAt: null },
+        select: { id: true },
+      });
+      if (!member) throw new BadRequestException('That person is not in this workspace any more.');
+    }
 
     const reason = (body.reason && body.reason in HANDOVER_REASON_LABELS ? body.reason : 'MANUAL') as HandoverReason;
-    return this.handover.request({
+    const outcome = await this.handover.request({
       conversationId: conversation.id,
       reason,
       note:         body.note ?? null,
@@ -84,6 +91,11 @@ export class HandoverController {
       assignToId:   body.assignToId ?? null,
       byUserId:     scope.userId,
     });
+    recordAudit(this.prisma, scope, {
+      action: 'TRANSFER', resource: 'conversation', resourceId: conversation.id,
+      metadata: { reason, assignedToId: outcome?.assignedToId ?? null, departmentId: outcome?.departmentId ?? null },
+    });
+    return outcome;
   }
 
   @Post('handovers/:id/accept')

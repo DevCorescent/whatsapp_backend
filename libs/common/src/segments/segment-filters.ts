@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
+import { normalizePhone } from '../phone';
 
 /**
  * What a segment means, in one place.
@@ -19,10 +20,12 @@ const TEXT_FIELDS = ['name', 'location', 'company', 'source', 'email'] as const;
 type TextField = (typeof TEXT_FIELDS)[number];
 
 type TextOp = 'is' | 'contains' | 'is_not' | 'starts_with' | 'ends_with' | 'is_empty' | 'not_empty';
+type PhoneOp = 'is' | 'is_not' | 'contains' | 'starts_with' | 'ends_with';
 const EMPTY_VALUE_OPS: TextOp[] = ['is_empty', 'not_empty'];
 
 export type SegmentRule =
   | { field: TextField;       op: TextOp;                   values: string[] }
+  | { field: 'phone';         op: PhoneOp;                values: string[] }
   | { field: 'tags';          op: 'any' | 'all' | 'none';  values: string[] }
   | { field: 'status';        op: 'is';                     values: ('active' | 'opted_out' | 'blacklisted')[] }
   | { field: 'leadStage';     op: 'any';                    values: string[] }
@@ -73,6 +76,20 @@ function textClause(field: TextField, op: TextOp, values: string[]): Record<stri
   };
 }
 
+/**
+ * Numbers are stored as bare digits, so what was typed is reduced to the same form:
+ * "+91 70790 00797" has to find 917079000797. A value with no digits in it matches
+ * nobody, because an empty "contains" would match everybody.
+ */
+function phoneClause(op: PhoneOp, values: string[]): Record<string, unknown> {
+  const numbers = values.map(normalizePhone).filter(Boolean);
+  if (!numbers.length) return { id: { in: [] } };
+  if (op === 'is')     return { phone: { in: numbers } };
+  if (op === 'is_not') return { phone: { notIn: numbers } };
+  const match = op === 'starts_with' ? 'startsWith' : op === 'ends_with' ? 'endsWith' : 'contains';
+  return { OR: numbers.map((n) => ({ phone: { [match]: n } })) };
+}
+
 export async function buildWhere(
   prisma: PrismaService,
   tenantId: string,
@@ -102,6 +119,10 @@ export async function buildWhere(
       case 'source':
       case 'email':
         and.push(textClause(rule.field, rule.op, rule.values));
+        break;
+
+      case 'phone':
+        and.push(phoneClause(rule.op, rule.values));
         break;
 
       case 'tags':

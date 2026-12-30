@@ -1,6 +1,6 @@
 import { Injectable, Logger, NotFoundException, ConflictException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope, normalizePhone, buildWhere, type SegmentRule } from '@lib/common';
+import { TenantScope, normalizePhone, buildWhere, recordAudit, type SegmentRule } from '@lib/common';
 import { InboundPipelineService } from '../../../apps/messaging/src/webhook/inbound-pipeline.service';
 
 @Injectable()
@@ -276,6 +276,7 @@ export class ContactsService {
           data:           (ids ?? []).map(contactId => ({ contactId, tagId: tagId! })),
           skipDuplicates: true,
         });
+        if (result.count) recordAudit(this.prisma, scope, { action: 'TAG', resource: 'contact', metadata: { tagId, added: result.count } });
         return { affected: result.count };
       }
 
@@ -283,6 +284,7 @@ export class ContactsService {
         const result = await this.prisma.contactTag.deleteMany({
           where: { contactId: { in: ids ?? [] }, tagId },
         });
+        if (result.count) recordAudit(this.prisma, scope, { action: 'TAG', resource: 'contact', metadata: { tagId, removed: result.count } });
         return { affected: result.count };
       }
 
@@ -624,6 +626,10 @@ export class ContactsService {
     // rather than stripping its labels and then failing.
     const tags = await this.resolveTags(scope, tagNames);
 
+    const before = await this.prisma.contactTag.findMany({
+      where: { contactId }, select: { tagId: true, tag: { select: { name: true } } },
+    });
+
     await this.prisma.contactTag.deleteMany({ where: { contactId } });
     for (const tag of tags) {
       // ContactTag PK is (contactId, tagId) — upsert is a no-op if it already exists
@@ -632,6 +638,13 @@ export class ContactsService {
         create: { contactId, tagId: tag.id },
         update: {},
       });
+    }
+
+    // Saving a contact sends its labels along whether or not they changed.
+    const added   = tags.filter((t) => !before.some((b) => b.tagId === t.id)).map((t) => t.name);
+    const removed = before.filter((b) => !tags.some((t) => t.id === b.tagId)).map((b) => b.tag.name);
+    if (added.length || removed.length) {
+      recordAudit(this.prisma, scope, { action: 'TAG', resource: 'contact', resourceId: contactId, metadata: { added, removed } });
     }
   }
 }

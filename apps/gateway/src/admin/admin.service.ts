@@ -6,7 +6,7 @@ import {
   TenantScope, PERMISSIONS, accountCeiling, roleDefaults, resolvePermission, MessageRatesService, WalletService,
   decryptSecret, computeBulkPrices, type BulkPriceChange, PermissionsService,
   type Permission, PLATFORM_PERMISSIONS, requireFields, isInvitableRole, StorageService,
-  TENANT_ROLES, subdomainFromName, isClaimableSubdomain,
+  TENANT_ROLES, subdomainFromName, isClaimableSubdomain, csvCell,
 } from '@lib/common';
 import * as bcrypt from 'bcryptjs';
 import { randomUUID } from 'node:crypto';
@@ -486,11 +486,7 @@ export class AdminService {
 
   // ── Audit Logs ─────────────────────────────────────────────────────────────
 
-  async listAuditLogs(scope: TenantScope, query: { tenantId?: string; page?: number; limit?: number; q?: string }) {
-    await this.guard(scope, 'platform.audit.view');
-    const page  = Math.max(1, query.page ?? 1);
-    const limit = Math.min(200, query.limit ?? 20);
-    const skip  = (page - 1) * limit;
+  private auditLogWhere(query: { tenantId?: string; q?: string }) {
     const where: any = {};
     if (query.tenantId) where.tenantId = query.tenantId;
     if (query.q) {
@@ -501,6 +497,32 @@ export class AdminService {
         { user: { email: { contains: query.q, mode: 'insensitive' } } },
       ];
     }
+    return where;
+  }
+
+  /** What the screen is showing, search included, as a file. Newest 10,000 rows. */
+  async exportAuditLogs(scope: TenantScope, query: { tenantId?: string; q?: string }): Promise<string> {
+    await this.guard(scope, 'platform.audit.view');
+    const logs = await this.prisma.auditLog.findMany({
+      where:   this.auditLogWhere(query),
+      take:    10_000,
+      orderBy: { createdAt: 'desc' },
+      include: { user: { select: { name: true, email: true } }, tenant: { select: { name: true } } },
+    });
+    const rows = logs.map((l) => [
+      l.createdAt.toISOString(), l.action, l.resource, l.resourceId, l.user?.name, l.user?.email, l.tenant?.name,
+      l.metadata ? JSON.stringify(l.metadata) : '',
+    ]);
+    return [['when', 'action', 'resource', 'resourceId', 'user', 'email', 'workspace', 'details'], ...rows]
+      .map((r) => r.map(csvCell).join(',')).join('\r\n');
+  }
+
+  async listAuditLogs(scope: TenantScope, query: { tenantId?: string; page?: number; limit?: number; q?: string }) {
+    await this.guard(scope, 'platform.audit.view');
+    const page  = Math.max(1, query.page ?? 1);
+    const limit = Math.min(200, query.limit ?? 20);
+    const skip  = (page - 1) * limit;
+    const where = this.auditLogWhere(query);
 
     const [logs, total] = await Promise.all([
       this.prisma.auditLog.findMany({

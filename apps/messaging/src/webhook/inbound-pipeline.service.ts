@@ -14,7 +14,7 @@ import {
   NotificationsService, MANAGER_ROLES,
   normalizePhone, assertOutboundUrl, flattenJson, variableNameFor, aiAnswersByDefault,
   recordAiUsage, aiTokenBudget,
-  relevantPassages, faqScore, keywordsOf,
+  relevantPassages, faqScore, keywordsOf, recordAudit,
 } from '@lib/common';
 import { runFlowStep } from './chatbot/engine';
 import { toFlowDocument } from './chatbot/types';
@@ -1149,6 +1149,9 @@ export class InboundPipelineService {
           });
           // Left in the variables so a later step can refer to the enquiry it just opened.
           nodeVars.leadId = lead.id;
+          recordAudit(this.prisma, { tenantId: conversation.tenantId }, {
+            action: 'CREATE', resource: 'lead', resourceId: lead.id, metadata: { by: 'CHATBOT', flow: flow.name },
+          });
           return `Opened an enquiry in ${stage.name}`;
         },
 

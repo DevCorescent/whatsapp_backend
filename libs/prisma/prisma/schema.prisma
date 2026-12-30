@@ -336,6 +336,7 @@ model User {
   resetTokens          PasswordResetToken[]
   pushSubscriptions    PushSubscription[]
   assignedTickets      Ticket[]             @relation("AssignedTicketAgent")
+  ticketComments       TicketComment[]      @relation("TicketCommentAuthor")
   userPermissions      UserPermission[]     @relation("UserPermissions")
   tenant               Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
@@ -544,7 +545,7 @@ model Conversation {
   flowRuns              FlowRun[]
   handovers             HandoverRequest[]
   messages              Message[]
-  ticket                Ticket?
+  tickets                Ticket[]
 
   @@index([tenantId, status])
   @@index([businessId, status])
@@ -1341,7 +1342,7 @@ model ChatbotFlow {
 model Ticket {
   id             String         @id @default(cuid())
   tenantId       String
-  conversationId String?        @unique
+  conversationId String?
   assignedToId   String?
   subject        String
   status         TicketStatus   @default(OPEN)
@@ -1357,10 +1358,27 @@ model Ticket {
   business       Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
   conversation   Conversation?  @relation(fields: [conversationId], references: [id])
   tenant         Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  comments       TicketComment[]
 
   @@index([tenantId, status])
   @@index([businessId, status])
+  @@index([conversationId])
   @@map("tickets")
+}
+
+/// What the team says to each other about a ticket. Never sent to the customer.
+model TicketComment {
+  id        String   @id @default(cuid())
+  tenantId  String
+  ticketId  String
+  authorId  String?
+  body      String
+  createdAt DateTime @default(now())
+  author    User?    @relation("TicketCommentAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_comments")
 }
 
 model KnowledgeDoc {

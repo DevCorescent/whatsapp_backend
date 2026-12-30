@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
+import { recordAudit } from '../audit';
 import { LlmService } from '../ai/llm.service';
 import { MANAGER_ROLES, NotificationsService } from '../notifications/notifications.service';
 
@@ -338,6 +339,9 @@ export class LeadQualificationService {
 
     await this.recordActivity(lead.id, opts.userId, score, label, confidence, verdict, breakdown);
     await this.announce(conversation, config, lead.id, score, label);
+    recordAudit(this.prisma, { tenantId: conversation.tenantId, userId: opts.userId }, {
+      action: 'CREATE', resource: 'lead', resourceId: lead.id, metadata: { title: lead.title, by: 'AI' },
+    });
     this.logger.log(`Qualified ${conversationId} as lead ${lead.id}: ${score} (${label})`);
     return { status: 'created', leadId: lead.id, score, label };
   }

@@ -49,6 +49,7 @@ export * from './hosting/vercel-domains';
 export * from './brand-host';
 export * from './brand-url';
 export * from './csv';
+export * from './audit';
 export * from './segments/segment-filters';
 export * from './chatbot/flow-validation';
 export * from './chatbot/flow-conflicts';

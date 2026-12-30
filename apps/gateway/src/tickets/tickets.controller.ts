@@ -57,6 +57,18 @@ export class TicketsController {
     return this.svc.update(scope, id, body);
   }
 
+  @Get(':id/comments')
+  @ApiOperation({ summary: 'Comments the team left on a ticket' })
+  listComments(@CurrentTenant() scope: TenantScope, @Param('id') id: string) {
+    return this.svc.listComments(scope, id);
+  }
+
+  @Post(':id/comments')
+  @ApiOperation({ summary: 'Comment on a ticket' })
+  addComment(@CurrentTenant() scope: TenantScope, @Param('id') id: string, @Body() body: { body?: unknown }) {
+    return this.svc.addComment(scope, id, body?.body);
+  }
+
   @Delete(':id')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Delete a ticket' })

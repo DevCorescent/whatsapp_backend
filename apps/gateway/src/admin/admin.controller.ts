@@ -181,6 +181,20 @@ export class AdminController {
     return this.svc.assignPlan(scope, tenantId, planId, billingCycle ?? 'MONTHLY');
   }
 
+  @Get('audit-logs/export')
+  @ApiOperation({ summary: 'Audit log CSV export (super admin)' })
+  async exportAuditLogs(
+    @CurrentTenant() scope: TenantScope,
+    @Res() res: Response,
+    @Query('tenantId') tenantId?: string,
+    @Query('q')        q?: string,
+  ) {
+    const csv = await this.svc.exportAuditLogs(scope, { tenantId, q });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="audit-logs.csv"');
+    res.send(csv);
+  }
+
   @Get('audit-logs')
   @ApiOperation({ summary: 'List audit logs (super admin)' })
   listAuditLogs(

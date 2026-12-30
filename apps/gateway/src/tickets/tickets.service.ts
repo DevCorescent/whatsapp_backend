@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope, NotificationsService, MANAGER_ROLES } from '@lib/common';
+import { TenantScope, NotificationsService, MANAGER_ROLES, recordAudit } from '@lib/common';
+
+const COMMENT_MAX = 5000;
 
 @Injectable()
 export class TicketsService {
@@ -60,6 +62,7 @@ export class TicketsService {
       priority?:       string;
       department?:     string;
       slaDeadline?:    string;
+      details?:        string;
     },
   ) {
     let conversationId = data.conversationId;
@@ -87,6 +90,15 @@ export class TicketsService {
         department:     data.department,
         slaDeadline:    data.slaDeadline ? new Date(data.slaDeadline) : undefined,
         status:         'OPEN',
+        // The form has always asked what went wrong and the answer was dropped here. It
+        // opens the ticket's comments, which is where the reply to it will be written.
+        ...(data.details?.trim() ? {
+          comments: { create: {
+            tenantId: scope.tenantId,
+            authorId: scope.userId,
+            body:     data.details.trim().slice(0, COMMENT_MAX),
+          } },
+        } : {}),
       },
     });
 
@@ -111,16 +123,12 @@ export class TicketsService {
       data:       { ticketId: ticket.id, conversationId: ticket.conversationId },
     });
 
-    void this.prisma.auditLog.create({
-      data: {
-        tenantId:   scope.tenantId,
-        userId:     scope.userId,
-        action:     'CREATE',
-        resource:   'ticket',
-        resourceId: ticket.id,
-        metadata:   { subject: ticket.subject, conversationId: ticket.conversationId },
-      },
-    }).catch(() => undefined);
+    recordAudit(this.prisma, scope, {
+      action:     'CREATE',
+      resource:   'ticket',
+      resourceId: ticket.id,
+      metadata:   { subject: ticket.subject, conversationId: ticket.conversationId },
+    });
 
     return ticket;
   }
@@ -171,6 +179,31 @@ export class TicketsService {
     }
 
     return this.prisma.ticket.update({ where: { id }, data: updateData });
+  }
+
+  // ── Comments ───────────────────────────────────────────────────────────────
+
+  async listComments(scope: TenantScope, ticketId: string) {
+    await this.get(scope, ticketId); // 404 guard
+    return this.prisma.ticketComment.findMany({
+      where:   { ticketId },
+      orderBy: { createdAt: 'asc' },
+      select:  { id: true, body: true, createdAt: true, author: { select: { id: true, name: true, avatar: true } } },
+    });
+  }
+
+  async addComment(scope: TenantScope, ticketId: string, rawBody: unknown) {
+    const body = typeof rawBody === 'string' ? rawBody.trim() : '';
+    if (!body) throw new BadRequestException('Write a comment first.');
+    if (body.length > COMMENT_MAX) throw new BadRequestException(`Keep the comment under ${COMMENT_MAX} characters.`);
+    await this.get(scope, ticketId); // 404 guard
+
+    const comment = await this.prisma.ticketComment.create({
+      data:   { tenantId: scope.tenantId, ticketId, authorId: scope.userId, body },
+      select: { id: true, body: true, createdAt: true, author: { select: { id: true, name: true, avatar: true } } },
+    });
+    recordAudit(this.prisma, scope, { action: 'COMMENT', resource: 'ticket', resourceId: ticketId });
+    return comment;
   }
 
   async remove(scope: TenantScope, id: string) {

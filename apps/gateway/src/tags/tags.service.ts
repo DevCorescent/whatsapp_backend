@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
-import { TenantScope } from '@lib/common';
+import { TenantScope, recordAudit } from '@lib/common';
 
 @Injectable()
 export class TagsService {
@@ -21,7 +21,7 @@ export class TagsService {
     });
     if (existing) throw new ConflictException('A tag with this name already exists');
 
-    return this.prisma.tag.create({
+    const tag = await this.prisma.tag.create({
       data: {
         name: data.name.trim(),
         color: data.color || '#6366f1',
@@ -29,6 +29,8 @@ export class TagsService {
         businessId: scope.businessId,
       },
     });
+    recordAudit(this.prisma, scope, { action: 'CREATE', resource: 'tag', resourceId: tag.id, metadata: { name: tag.name } });
+    return tag;
   }
 
   async update(scope: TenantScope, id: string, data: { name?: string; color?: string }) {
@@ -36,7 +38,9 @@ export class TagsService {
       where: { id, tenantId: scope.tenantId, businessId: scope.businessId },
     });
     if (!tag) throw new NotFoundException('Tag not found');
-    return this.prisma.tag.update({ where: { id }, data });
+    const updated = await this.prisma.tag.update({ where: { id }, data });
+    recordAudit(this.prisma, scope, { action: 'UPDATE', resource: 'tag', resourceId: id, metadata: { from: tag.name, name: updated.name } });
+    return updated;
   }
 
   async remove(scope: TenantScope, id: string) {
@@ -45,6 +49,7 @@ export class TagsService {
     });
     if (!tag) throw new NotFoundException('Tag not found');
     await this.prisma.tag.delete({ where: { id } });
+    recordAudit(this.prisma, scope, { action: 'DELETE', resource: 'tag', resourceId: id, metadata: { name: tag.name } });
     return { deleted: true };
   }
 }
