@@ -20,8 +20,8 @@ export class AuthController {
   @UseGuards(AuthGuard('local'))
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with email + password + tenantSlug' })
-  async login(@Body() _dto: LoginDto, @Request() req: any) {
-    return this.authService.login(req.user);
+  async login(@Body() dto: LoginDto, @Request() req: any) {
+    return this.authService.login(req.user, dto.host);
   }
 
   @Post('register')

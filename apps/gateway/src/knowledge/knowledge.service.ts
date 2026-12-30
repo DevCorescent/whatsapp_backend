@@ -8,6 +8,14 @@ import {
 } from '@lib/common';
 import { AiService } from '../ai/ai.service';
 
+/** How many passages a document splits into. Retrieval reads the text itself;
+ *  the count is what the knowledge card and the FAQ screen report. */
+function chunkCountOf(text: string): number {
+  const clean = text.trim();
+  if (!clean) return 0;
+  return Math.ceil(clean.length / 800);
+}
+
 const FLOW_TRIGGER_TYPES = [
   'KEYWORD',
   'INBOUND',
@@ -122,7 +130,11 @@ export class KnowledgeService {
     // The list shipped every document's full text to the browser and never displayed a
     // character of it — a single long PDF is a couple of hundred kilobytes of payload.
     // How much text there is, is the one thing the list does need to know.
-    const docs = rows.map(({ content, ...doc }) => ({ ...doc, textLength: content?.length ?? 0 }));
+    const docs = rows.map(({ content, ...doc }) => ({
+      ...doc,
+      textLength: content?.length ?? 0,
+      chunkCount: doc.chunkCount || chunkCountOf(content ?? ''),
+    }));
     return { docs, total, page, limit };
   }
 
@@ -156,6 +168,7 @@ export class KnowledgeService {
         url:        data.url ?? null,
         content:    data.content || null,
         isIndexed:  data.content.length > 0,
+        chunkCount: chunkCountOf(data.content),
         metadata:   {
           ...(data.metadata ?? {}),
           ...(data.problem ? { problem: data.problem } : {}),
@@ -269,7 +282,7 @@ export class KnowledgeService {
       if (!text) throw new BadRequestException(problem ?? 'That page had no readable text.');
       return this.prisma.knowledgeDoc.update({
         where: { id },
-        data:  { content: text, isIndexed: true },
+        data:  { content: text, isIndexed: true, chunkCount: chunkCountOf(text) },
       });
     }
 
@@ -279,7 +292,10 @@ export class KnowledgeService {
       );
     }
 
-    return this.prisma.knowledgeDoc.update({ where: { id }, data: { isIndexed: true } });
+    return this.prisma.knowledgeDoc.update({
+      where: { id },
+      data:  { isIndexed: true, chunkCount: chunkCountOf(doc.content ?? '') },
+    });
   }
 
   // ── FAQ state (stored in doc.metadata) ─────────────────────────────────────

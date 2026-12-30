@@ -19,6 +19,7 @@ export class ExportController {
     @Query('type')     type: string,
     @Query('resource') resource: string,   // Next.js uses ?resource=
     @Query('format')   format: string,
+    @Query('period')   period: string,
     @Res() res: Response,
   ) {
     const key = resource ?? type ?? 'contacts';
@@ -28,12 +29,12 @@ export class ExportController {
     // back apart on the client — where the phone column, deliberately written as a
     // spreadsheet formula, would have to be taken apart again.
     if (format === 'json') {
-      const data = await this.svc.exportRows(scope, key);
+      const data = await this.svc.exportRows(scope, key, period);
       res.json({ success: true, data });
       return;
     }
 
-    const csv = await this.svc.exportCsv(scope, key);
+    const csv = await this.svc.exportCsv(scope, key, period);
     const filename = `${key}-${Date.now()}.csv`;
     res.header('Content-Type', 'text/csv');
     res.header('Content-Disposition', `attachment; filename="${filename}"`);

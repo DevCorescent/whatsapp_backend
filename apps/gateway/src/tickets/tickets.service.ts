@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@lib/prisma';
 import { TenantScope, NotificationsService, MANAGER_ROLES } from '@lib/common';
 
@@ -55,18 +55,33 @@ export class TicketsService {
     data: {
       subject: string;
       conversationId?: string;
+      contactId?:      string;
       assignedToId?:   string;
       priority?:       string;
       department?:     string;
       slaDeadline?:    string;
     },
   ) {
+    let conversationId = data.conversationId;
+    // The new-ticket form sends the contact. The ticket itself only stores a
+    // conversation, so the chat tab can find it. Without this lookup the row was
+    // saved with no conversation and both the chat and the detail lost the person.
+    if (!conversationId && data.contactId) {
+      const conv = await this.prisma.conversation.findFirst({
+        where:   { tenantId: scope.tenantId, businessId: scope.businessId, contactId: data.contactId },
+        orderBy: { lastMessageAt: 'desc' },
+        select:  { id: true },
+      });
+      if (!conv) throw new BadRequestException('That contact has no conversation to attach this ticket to.');
+      conversationId = conv.id;
+    }
+
     const ticket = await this.prisma.ticket.create({
       data: {
         tenantId:       scope.tenantId,
         businessId:     scope.businessId,
         subject:        data.subject,
-        conversationId: data.conversationId,
+        conversationId,
         assignedToId:   data.assignedToId,
         priority:       (data.priority ?? 'MEDIUM') as any,
         department:     data.department,
@@ -95,6 +110,17 @@ export class TicketsService {
       href:       `/tickets?t=${ticket.id}`,
       data:       { ticketId: ticket.id, conversationId: ticket.conversationId },
     });
+
+    void this.prisma.auditLog.create({
+      data: {
+        tenantId:   scope.tenantId,
+        userId:     scope.userId,
+        action:     'CREATE',
+        resource:   'ticket',
+        resourceId: ticket.id,
+        metadata:   { subject: ticket.subject, conversationId: ticket.conversationId },
+      },
+    }).catch(() => undefined);
 
     return ticket;
   }

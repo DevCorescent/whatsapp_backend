@@ -15,4 +15,9 @@ export class LoginDto {
   @IsOptional()
   @IsString()
   tenantSlug?: string;
+
+  @ApiProperty({ required: false, description: 'The site the person is signing in on' })
+  @IsOptional()
+  @IsString()
+  host?: string;
 }

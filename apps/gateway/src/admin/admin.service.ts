@@ -1129,17 +1129,26 @@ export class AdminService {
     };
   }
 
-  async getRevenueExport(scope: TenantScope, query: { days?: number }) {
+  async getRevenueExport(scope: TenantScope, _query: { days?: number }) {
     await this.guard(scope, 'platform.revenue.view');
-    const since = new Date(Date.now() - (query.days ?? 30) * 86_400_000);
+    // The headline adds up every live plan. The file used to keep only subscriptions
+    // created in the last 30 days, so an older Growth customer was in the total and
+    // missing from the CSV.
     const subs  = await this.prisma.subscription.findMany({
-      where:   { status: { in: ['ACTIVE', 'TRIALING'] }, createdAt: { gte: since } },
+      where:   {
+        status: { in: ['ACTIVE', 'TRIALING'] },
+        tenant: { accountType: { not: 'PLATFORM' }, isActive: true },
+      },
       include: { plan: { select: { displayName: true, priceMonthly: true } }, tenant: { select: { name: true } } },
       orderBy: { createdAt: 'desc' },
     });
+    const cell = (v: unknown) => {
+      const s = String(v ?? '');
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
     const header = 'customerId,customerName,plan,priceMonthly,createdAt';
     const rows = subs.map(s =>
-      `${s.tenantId},${s.tenant?.name ?? ''},${s.plan?.displayName ?? ''},${s.plan?.priceMonthly ?? 0},${s.createdAt.toISOString()}`,
+      [s.tenantId, s.tenant?.name ?? '', s.plan?.displayName ?? '', s.plan?.priceMonthly ?? 0, s.createdAt.toISOString()].map(cell).join(','),
     );
     return [header, ...rows].join('\n');
   }

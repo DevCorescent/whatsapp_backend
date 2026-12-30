@@ -53,7 +53,7 @@ export class ConversationsService {
   async findAll(scope: TenantScope, query: {
     page?: number; limit?: number; status?: string; search?: string;
     assignedToId?: string; isAiActive?: boolean; whatsappIntegrationId?: string;
-    hasAiReply?: boolean;
+    hasAiReply?: boolean; hasAssignee?: boolean;
   }) {
     const page  = Math.max(1, query.page ?? 1);
     const limit = Math.min(200, query.limit ?? 30);
@@ -62,6 +62,9 @@ export class ConversationsService {
     const where: any = { tenantId: scope.tenantId, businessId: scope.businessId };
     if (query.status)        where.status      = query.status;
     if (query.assignedToId)  where.assignedToId = query.assignedToId;
+    // The Assigned tab is "somebody owns this chat", not a status. Assigning a chat
+    // writes assignedToId and leaves status OPEN, so a status of ASSIGNED matched nothing.
+    if (query.hasAssignee)   where.assignedToId = { not: null };
     if (query.isAiActive != null) where.isAiActive = query.isAiActive;
     // "The AI handled this one" is a fact about what was said, not about the switch:
     // a thread the AI answered last week still counts after someone turns it off, and a
@@ -641,6 +644,20 @@ export class ConversationsService {
       },
     });
     void this.events.conversationUpdated(id);
+    void this.prisma.auditLog.create({
+      data: {
+        tenantId:   scope.tenantId,
+        userId:     scope.userId,
+        action:     data.assignedToId !== undefined ? 'ASSIGN' : 'UPDATE',
+        resource:   'conversation',
+        resourceId: id,
+        metadata:   {
+          status: data.status ?? null,
+          assignedToId: data.assignedToId ?? null,
+          labels: data.labels ?? null,
+        },
+      },
+    }).catch(() => undefined);
 
     const newAssignee = data.assignedToId;
     if (newAssignee && newAssignee !== exists.assignedToId && newAssignee !== scope.userId) {
@@ -770,6 +787,17 @@ export class ConversationsService {
     });
 
     void this.events.messageNew(message.id);
+    if (payload.isNote) {
+      void this.prisma.auditLog.create({
+        data: {
+          tenantId:   scope.tenantId,
+          userId:     scope.userId,
+          action:     'NOTE',
+          resource:   'conversation',
+          resourceId: conversationId,
+        },
+      }).catch(() => undefined);
+    }
     this.logger.log(`sendMessage done — messageId=${message.id}`);
     return message;
   }

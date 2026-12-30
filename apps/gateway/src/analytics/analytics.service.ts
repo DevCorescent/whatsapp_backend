@@ -129,6 +129,16 @@ export class AnalyticsService {
     const delta = (cur: number, prev: number): number | null =>
       prev === 0 ? null : Math.round(((cur - prev) / prev) * 100);
 
+    const scoreGroups = await this.prisma.lead.groupBy({
+      by: ['scoreLabel'],
+      where: { businessId: bid },
+      _count: { _all: true },
+    });
+    const scoreDistribution = (['COLD', 'WARM', 'HOT', 'QUALIFIED'] as const).map((label) => ({
+      label,
+      count: scoreGroups.find((g) => g.scoreLabel === label)?._count._all ?? 0,
+    }));
+
     return {
       totalConversations,
       openConversations,
@@ -140,7 +150,7 @@ export class AnalyticsService {
       conversionRate,
       leadsByStage,
       messagesChart,
-      scoreDistribution:   [{ label: 'Unscored', count: totalLeads }],
+      scoreDistribution,
       campaignPerformance: campaignPerf,
       agentPerformance:    agentPerf,
       deltas: {

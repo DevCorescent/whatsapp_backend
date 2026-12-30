@@ -11,6 +11,15 @@ import { TenantScope, csvCell, csvPhone } from '@lib/common';
  * Every other cell goes through `csvCell`, which also makes a value starting with `=`
  * inert — exported customer text must never execute in whoever's spreadsheet opens it.
  */
+function periodStart(period?: string): Date | null {
+  if (!period || period === 'all') return null;
+  const now = new Date();
+  if (period === 'today') return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const days = period === '7d' ? 7 : period === '90d' ? 90 : period === '30d' ? 30 : null;
+  if (!days) return null;
+  return new Date(now.getTime() - days * 86_400_000);
+}
+
 function buildCsv(headers: string[], rows: unknown[][], phoneColumns: string[] = []): string {
   const isPhone = headers.map((h) => phoneColumns.includes(h));
   const lines: string[] = [headers.map(csvCell).join(',')];
@@ -25,8 +34,8 @@ export class ExportService {
   constructor(private readonly prisma: PrismaService) {}
 
   /** The CSV, built from the same rows the printable view uses. */
-  async exportCsv(scope: TenantScope, type: string): Promise<string> {
-    const { headers, rows, phoneColumns } = await this.exportRows(scope, type);
+  async exportCsv(scope: TenantScope, type: string, period?: string): Promise<string> {
+    const { headers, rows, phoneColumns } = await this.exportRows(scope, type, period);
     return buildCsv(headers, rows, phoneColumns);
   }
 
@@ -39,8 +48,11 @@ export class ExportService {
   async exportRows(
     scope: TenantScope,
     type: string,
+    period?: string,
   ): Promise<{ title: string; headers: string[]; rows: unknown[][]; phoneColumns: string[] }> {
     const { tenantId, businessId } = scope;
+    const since = periodStart(period);
+    const createdAt = since ? { gte: since } : undefined;
 
     if (type === 'contacts') {
       const contacts = await this.prisma.contact.findMany({
@@ -164,8 +176,59 @@ export class ExportService {
       return { title: 'FAQ interest', headers, rows, phoneColumns: ['contactPhone'] };
     }
 
+    if (type === 'conversations') {
+      const conversations = await this.prisma.conversation.findMany({
+        where:   { tenantId, businessId, ...(createdAt ? { createdAt } : {}) },
+        orderBy: { lastMessageAt: 'desc' },
+        take:    5000,
+        select: {
+          id: true, status: true, createdAt: true, lastMessageAt: true,
+          contact:    { select: { name: true, phone: true } },
+          assignedTo: { select: { name: true } },
+        },
+      });
+      const headers = ['id', 'contact', 'phone', 'status', 'agent', 'opened', 'closed'];
+      const rows = conversations.map((c) => [
+        c.id, c.contact?.name, c.contact?.phone, c.status, c.assignedTo?.name ?? '',
+        c.createdAt.toISOString(),
+        c.status === 'RESOLVED' || c.status === 'CLOSED' ? (c.lastMessageAt?.toISOString() ?? '') : '',
+      ]);
+      return { title: 'Conversations', headers, rows, phoneColumns: ['phone'] };
+    }
+
+    if (type === 'agents') {
+      const grouped = await this.prisma.conversation.groupBy({
+        by: ['assignedToId'],
+        where: { tenantId, businessId, assignedToId: { not: null }, ...(createdAt ? { createdAt } : {}) },
+        _count: { _all: true },
+      });
+      const ids = grouped.map((g) => g.assignedToId).filter(Boolean) as string[];
+      const users = ids.length
+        ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })
+        : [];
+      const names = new Map(users.map((u) => [u.id, u.name]));
+      const resolved = await this.prisma.conversation.groupBy({
+        by: ['assignedToId'],
+        where: {
+          tenantId, businessId, assignedToId: { not: null },
+          status: { in: ['RESOLVED', 'CLOSED'] },
+          ...(createdAt ? { createdAt } : {}),
+        },
+        _count: { _all: true },
+      });
+      const resolvedBy = new Map(resolved.map((r) => [r.assignedToId, r._count._all]));
+      const headers = ['agent', 'assigned', 'resolved', 'rate'];
+      const rows = grouped.map((g) => {
+        const assigned = g._count._all;
+        const done = resolvedBy.get(g.assignedToId) ?? 0;
+        const rate = assigned > 0 ? `${Math.round((done / assigned) * 100)}%` : '0%';
+        return [names.get(g.assignedToId!) ?? 'Unknown', assigned, done, rate];
+      });
+      return { title: 'Agent performance', headers, rows, phoneColumns: [] };
+    }
+
     throw new BadRequestException(
-      `Unknown export type: ${type}. Must be contacts, campaigns, leads, ivr-responses or faq-interest.`,
+      `Unknown export type: ${type}. Must be contacts, campaigns, leads, conversations, agents, ivr-responses or faq-interest.`,
     );
   }
 }

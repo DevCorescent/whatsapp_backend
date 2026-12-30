@@ -186,7 +186,7 @@ export class AuthService {
     return this.login(target);
   }
 
-  async login(user: { id: string; email: string; role: string; tenantId: string }) {
+  async login(user: { id: string; email: string; role: string; tenantId: string }, host?: string) {
     const [business, fullUser] = await Promise.all([
       this.prisma.business.findFirst({
         where:   { tenantId: user.tenantId },
@@ -207,11 +207,23 @@ export class AuthService {
       }),
     ]);
 
+    if (fullUser) await this.assertLoginHost(fullUser, host);
+
     // The team page reads this. It used to be written only when the live socket
     // connected, so a normal sign-in still showed "Never".
     void this.prisma.user.update({
       where: { id: user.id },
       data:  { lastLoginAt: new Date() },
+    }).catch(() => undefined);
+
+    void this.prisma.auditLog.create({
+      data: {
+        tenantId: user.tenantId,
+        userId:   user.id,
+        action:   'LOGIN',
+        resource: 'session',
+        resourceId: user.id,
+      },
     }).catch(() => undefined);
 
     const payload: JwtPayload = {
@@ -238,6 +250,54 @@ export class AuthService {
         parentTenantId: fullUser!.tenant.parentId ?? null,
       },
     };
+  }
+
+  /**
+   * A white-label account stays on its own site, and a platform account stays on the
+   * platform. Cookies are already per host; this stops the password itself being
+   * accepted on the wrong front door.
+   */
+  private async assertLoginHost(
+    user: { tenantId: string; tenant: { accountType: string; parentId: string | null } },
+    host?: string,
+  ) {
+    const h = normalizeHost(host);
+    if (!h || h === 'localhost' || h === '127.0.0.1') return;
+
+    const where = brandHostWhere(h, process.env.PLATFORM_ROOT_DOMAIN);
+    const brand = where
+      ? await this.prisma.whiteLabelConfig.findFirst({ where, select: { tenantId: true } })
+      : null;
+
+    if (brand) {
+      const allowed = user.tenantId === brand.tenantId || user.tenant.parentId === brand.tenantId;
+      if (!allowed) throw new ForbiddenException('WRONG_HOST:This account signs in on the main site.');
+      return;
+    }
+
+    const ownerId = user.tenant.accountType === 'RESELLER'
+      ? user.tenantId
+      : user.tenant.accountType === 'CLIENT'
+        ? user.tenant.parentId
+        : null;
+    if (!ownerId) return;
+
+    const owned = await this.prisma.whiteLabelConfig.findFirst({
+      where: {
+        tenantId: ownerId,
+        isActive: true,
+        suspendedAt: null,
+        tenant: { accountType: 'RESELLER', resellerType: 'WHITE_LABEL', isActive: true },
+      },
+      select: { domain: true, subdomain: true },
+    });
+    const root = normalizeHost(process.env.PLATFORM_ROOT_DOMAIN);
+    const home = owned?.domain
+      ? `https://${normalizeHost(owned.domain)}`
+      : owned?.subdomain && root
+        ? `https://${owned.subdomain}.${root}`
+        : null;
+    if (home) throw new ForbiddenException(`WRONG_HOST:This account signs in at ${home}.`);
   }
 
   async me(userId: string) {

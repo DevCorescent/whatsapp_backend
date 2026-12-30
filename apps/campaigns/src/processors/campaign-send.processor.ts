@@ -255,6 +255,10 @@ export class CampaignSendProcessor {
       }
 
       this.logger.log(`Sent campaign=${campaignId} phone=${recipient.phone} waMessageId=${waMessageId}`);
+      await this.recordInThread({
+        campaign, campaignId, tenantId, businessId,
+        phone: recipient.phone, waMessageId, variables,
+      });
       const completed = await this.tryComplete(campaignId, tenantId);
       if (completed) await this.progress.emitNow(campaignId); else this.progress.touch(campaignId);
 
@@ -427,6 +431,75 @@ export class CampaignSendProcessor {
   //   - the race condition (concurrent workers both seeing "done" and firing the webhook twice)
   // Postgres guarantees only ONE concurrent UPDATE matches the WHERE clause
   // on the transition from RUNNING → COMPLETED, so the webhook fires exactly once.
+  /**
+   * A campaign send used to update the campaign counters and never the inbox, so a
+   * delivered message was on the report and missing from the chat it was sent in.
+   */
+  private async recordInThread(input: {
+    campaign: CampaignData;
+    campaignId: string;
+    tenantId: string;
+    businessId: string;
+    phone: string;
+    waMessageId?: string;
+    variables: Record<string, string>;
+  }): Promise<void> {
+    try {
+      const tail = input.phone.replace(/\D/g, '').slice(-10);
+      if (!tail) return;
+      const contact = await this.prisma.contact.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          businessId: input.businessId,
+          OR: [{ phone: input.phone }, { phone: { endsWith: tail } }],
+        },
+        select: { id: true },
+      });
+      if (!contact) return;
+
+      let conversation = await this.prisma.conversation.findFirst({
+        where: { tenantId: input.tenantId, businessId: input.businessId, contactId: contact.id },
+        orderBy: { lastMessageAt: 'desc' },
+        select: { id: true },
+      });
+      if (!conversation) {
+        conversation = await this.prisma.conversation.create({
+          data: {
+            tenantId: input.tenantId,
+            businessId: input.businessId,
+            contactId: contact.id,
+            status: 'OPEN',
+            channel: 'WHATSAPP',
+          },
+          select: { id: true },
+        });
+      }
+
+      const template = input.campaign.template;
+      const raw = String(template?.body ?? template?.name ?? 'Campaign message');
+      const content = raw.replace(/\{\{\s*(\w+)\s*\}\}/g, (whole, key) => input.variables[key] ?? whole);
+      await this.prisma.message.create({
+        data: {
+          tenantId: input.tenantId,
+          businessId: input.businessId,
+          conversationId: conversation.id,
+          waMessageId: input.waMessageId,
+          direction: 'OUTBOUND',
+          type: 'TEMPLATE',
+          content,
+          status: 'SENT',
+          metadata: { templateName: template?.name ?? null, campaignId: input.campaignId },
+        },
+      });
+      await this.prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { lastMessageAt: new Date(), lastMessagePreview: content.slice(0, 100) },
+      });
+    } catch (err: any) {
+      this.logger.warn(`Campaign ${input.campaignId} was sent but not added to the thread: ${err?.message ?? err}`);
+    }
+  }
+
   private async tryComplete(campaignId: string, tenantId: string): Promise<boolean> {
     // Prisma maps camelCase fields to quoted camelCase columns in Postgres (confirmed by migration SQL).
     // Skipped recipients count towards being done: they were deliberately not sent to,
@@ -461,6 +534,15 @@ export class CampaignSendProcessor {
     setTimeout(() => {
       void this.announceCompletion(campaignId, tenantId);
     }, COMPLETION_SETTLE_MS).unref?.();
+    void this.prisma.auditLog.create({
+      data: {
+        tenantId:   c.tenantId ?? tenantId,
+        action:     'CAMPAIGN',
+        resource:   'campaign',
+        resourceId: campaignId,
+        metadata:   { name: c.name, sent: Number(c.sentCount), failed: Number(c.failedCount) },
+      },
+    }).catch(() => undefined);
     this.webhooks.dispatchEvent(c.tenantId ?? tenantId, 'campaign.completed', {
       campaignId,
       sentCount:      Number(c.sentCount),

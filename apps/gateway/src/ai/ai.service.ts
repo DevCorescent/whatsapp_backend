@@ -359,7 +359,7 @@ export class AiService {
       return;
     }
     if (tenantSettings?.aiEnabled === false) {
-      res.write(`data: ${JSON.stringify({ chunk: 'AI is disabled for this workspace.' })}\n\n`);
+      res.write(`data: ${JSON.stringify({ error: 'AI is disabled for this workspace.' })}\n\n`);
       res.write('data: [DONE]\n\n');
       res.end();
       return;

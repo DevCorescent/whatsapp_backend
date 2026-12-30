@@ -24,6 +24,7 @@ export class ConversationsController {
     @Query('assignedToId') assignedToId?: string,
     @Query('isAiActive')   isAiActive?: string,
     @Query('hasAiReply')   hasAiReply?: string,
+    @Query('hasAssignee') hasAssignee?: string,
     @Query('whatsappIntegrationId') whatsappIntegrationId?: string,
   ) {
     return this.svc.findAll(scope, {
@@ -34,6 +35,7 @@ export class ConversationsController {
       assignedToId,
       isAiActive:   isAiActive != null ? isAiActive === 'true' : undefined,
       hasAiReply:   hasAiReply === 'true' ? true : undefined,
+      hasAssignee:  hasAssignee === 'true' ? true : undefined,
       whatsappIntegrationId,
     });
   }
