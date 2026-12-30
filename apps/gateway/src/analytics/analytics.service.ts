@@ -67,7 +67,7 @@ export class AnalyticsService {
       }),
       // Agent performance
       this.prisma.conversation.groupBy({
-        by: ['assignedToId'],
+        by: ['assignedToId', 'status'],
         where: { businessId: bid, createdAt: dateFilter, assignedToId: { not: null } },
         _count: { _all: true },
       }),
@@ -108,15 +108,20 @@ export class AnalyticsService {
     }));
 
     // Resolve agent names
-    const agentIds = agentPerformance.map((a) => (a as any).assignedToId).filter(Boolean) as string[];
+    const agentIds = [...new Set(agentPerformance.map((a) => a.assignedToId as string))];
     const agents = agentIds.length
       ? await this.prisma.user.findMany({ where: { id: { in: agentIds } }, select: { id: true, name: true } })
       : [];
     const agentMap = new Map(agents.map((u) => [u.id, u.name]));
-    const agentPerf = agentPerformance.map((a) => ({
-      name:          agentMap.get((a as any).assignedToId) ?? 'Unknown',
-      conversations: (a._count as any)._all ?? 0,
-    }));
+    const agentPerf = agentIds.map((id) => {
+      const own = agentPerformance.filter((a) => a.assignedToId === id);
+      return {
+        id,
+        agent:         agentMap.get(id) ?? 'Unknown',
+        conversations: own.reduce((n, a) => n + a._count._all, 0),
+        resolved:      own.find((a) => a.status === 'RESOLVED')?._count._all ?? 0,
+      };
+    });
 
     const campaignPerf = campaignPerformance.map((c) => ({
       id: c.id, name: c.name,

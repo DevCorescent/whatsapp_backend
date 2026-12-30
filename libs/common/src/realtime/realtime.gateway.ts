@@ -138,9 +138,6 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       clearTimeout(pending);
       this.goingOffline.delete(identity.userId);
     }
-    void this.prisma.user
-      .update({ where: { id: identity.userId }, data: { lastLoginAt: new Date() } })
-      .catch(() => undefined);
     void this.announce(identity, true);
 
     this.logger.log(`WS connected user=${identity.userId} business=${identity.businessId || '-'} sid=${socket.id}`);

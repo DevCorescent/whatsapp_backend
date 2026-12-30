@@ -996,7 +996,7 @@ export class AdminService {
       this.prisma.tenant.count({ where: { ...CUSTOMERS, createdAt: { gte: thisMonthStart } } }),
       this.prisma.tenant.count({ where: { ...CUSTOMERS, createdAt: { gte: lastMonthStart, lt: thisMonthStart } } }),
       this.prisma.subscription.findMany({
-        where:   { status: { in: ['ACTIVE', 'TRIALING'] } },
+        where:   { status: { in: ['ACTIVE', 'TRIALING'] }, tenant: CUSTOMERS },
         include: { plan: { select: { priceMonthly: true, displayName: true, name: true } } },
       }),
       this.prisma.tenant.findMany({
@@ -1015,11 +1015,11 @@ export class AdminService {
       }),
       this.prisma.subscription.groupBy({
         by:    ['planId'],
-        where: { status: { in: ['ACTIVE', 'TRIALING'] } },
+        where: { status: { in: ['ACTIVE', 'TRIALING'] }, tenant: CUSTOMERS },
         _count: { _all: true },
       }),
       this.prisma.subscription.count({
-        where: { status: 'CANCELLED', cancelledAt: { gte: thisMonthStart } },
+        where: { status: 'CANCELLED', cancelledAt: { gte: thisMonthStart }, tenant: CUSTOMERS },
       }),
     ]);
 
@@ -1089,17 +1089,32 @@ export class AdminService {
       return { start, end, label };
     });
 
-    const subscriptions = await this.prisma.subscription.findMany({
-      include: {
-        plan:   { select: { name: true, displayName: true, priceMonthly: true } },
-        tenant: { select: { name: true, accountType: true, isActive: true } },
-      },
-      orderBy: { createdAt: 'asc' },
-    });
+    // What the platform itself was paid. Money that went to a white-label reseller's own
+    // account is that reseller's, not ours.
+    const paidToPlatform = { collectorId: null };
+    const [subscriptions, payments, totalTransactions, plans] = await Promise.all([
+      this.prisma.subscription.findMany({
+        where:   { tenant: CUSTOMERS },
+        include: {
+          plan:   { select: { name: true, displayName: true, priceMonthly: true } },
+          tenant: { select: { name: true, isActive: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.payment.findMany({
+        where:   paidToPlatform,
+        orderBy: { createdAt: 'desc' },
+        take:    20,
+        include: { tenant: { select: { name: true } } },
+      }),
+      this.prisma.payment.count({ where: paidToPlatform }),
+      this.prisma.plan.findMany({ select: { id: true, displayName: true } }),
+    ]);
+    const planName = new Map(plans.map((p) => [p.id, p.displayName]));
 
     const ACTIVE = ['ACTIVE', 'TRIALING'];
     const active = subscriptions.filter(s =>
-      ACTIVE.includes(s.status) && s.tenant?.accountType !== 'PLATFORM' && s.tenant?.isActive !== false,
+      ACTIVE.includes(s.status) && s.tenant?.isActive !== false,
     );
     const mrr    = active.reduce((sum, s) => sum + (s.plan?.priceMonthly ?? 0), 0);
     const customers = new Set(active.map(s => s.tenantId));
@@ -1140,13 +1155,16 @@ export class AdminService {
         ltv:  arpu * 24,
         trend: trend.map(m => ({ month: m.month, mrr: m.mrr })),
         byPlan,
-        transactions: [],
-        failed:       [],
-        collected: {
-          available:          false,
-          unavailableReason:  'Stripe is not configured on this deployment.',
-          totalTransactions:  0,
-        },
+        transactions: payments.map((p) => ({
+          id:      p.id,
+          tenant:  p.tenant.name,
+          plan:    (p.planId && planName.get(p.planId)) ?? null,
+          purpose: p.purpose,
+          amount:  p.amountMinor / 100,
+          gateway: p.provider.toUpperCase(),
+          date:    p.createdAt.toISOString(),
+        })),
+        totalTransactions,
       },
     };
   }

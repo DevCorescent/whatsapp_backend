@@ -183,8 +183,18 @@ export class PaymentGatewaysService {
       ...(webhookSecret ? { webhookSecret: this.seal(webhookSecret) } : {}),
       ...(input.isActive !== undefined ? { isActive: Boolean(input.isActive) } : {}),
     };
-    if (existing) await this.prisma.paymentGateway.update({ where: { id: existing.id }, data });
-    else await this.prisma.paymentGateway.create({ data: { tenantId: ownerId, provider, ...data, secret: this.seal(secret) } });
+    // One gateway is on at a time: connecting one, or switching it on, switches the other
+    // off. Its keys stay, so a payment already under way there still counts.
+    const turnsOn = existing ? input.isActive === true : input.isActive !== false;
+    await this.prisma.$transaction(async (tx) => {
+      if (turnsOn) {
+        await tx.paymentGateway.updateMany({
+          where: { tenantId: ownerId, provider: { not: provider } }, data: { isActive: false },
+        });
+      }
+      if (existing) await tx.paymentGateway.update({ where: { id: existing.id }, data });
+      else await tx.paymentGateway.create({ data: { tenantId: ownerId, provider, ...data, secret: this.seal(secret) } });
+    });
   }
 
   async removeSettings(ownerId: string, provider: string) {
